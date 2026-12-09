@@ -101,7 +101,7 @@ static __global__ void dsv4_hc_comb_f32(
     }
 }
 
-template <bool gated, typename T>
+template <bool gated, typename T, bool write_q8 = false>
 static __global__ void dsv4_hc_pre(
         const T * x,
         const T * weights,
@@ -117,7 +117,9 @@ static __global__ void dsv4_hc_pre(
         int64_t sw2,
         int64_t sd0,
         int64_t sd1,
-        float   scale) {
+        float   scale,
+        block_q8_1 * q8_dst) {
+    static_assert(!write_q8 || std::is_same_v<T, float>);
     ggml_cuda_pdl_lc();
     const int64_t ir = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t nr = n_embd * n_tokens;
@@ -143,7 +145,19 @@ static __global__ void dsv4_hc_pre(
         sum += xv * wv;
     }
 
-    dst[i0*sd0 + it*sd1] = ggml_cuda_cast<T>(scale * sum);
+    const float val = scale * sum;
+    dst[i0*sd0 + it*sd1] = ggml_cuda_cast<T>(val);
+    if constexpr (write_q8) {
+        const float amax = warp_reduce_max<QK8_1>(fabsf(val));
+        const float d = amax / 127.0f;
+        const int8_t q = amax == 0.0f ? 0 : roundf(val / d);
+        const int qsum = warp_reduce_sum<QK8_1, true>((int) q);
+        block_q8_1 & block = q8_dst[ir / QK8_1];
+        block.qs[ir % QK8_1] = q;
+        if (ir % QK8_1 == 0) {
+            block.ds = make_half2(d, d * qsum);
+        }
+    }
 }
 
 // gated: post = gate_scale_out*sigmoid(gate_scale_in*post), the fused SCALE -> SIGMOID -> SCALE chain of qwen4exp
@@ -318,13 +332,25 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
     auto kernel = gated ? dsv4_hc_pre<true, T> : dsv4_hc_pre<false, T>;
+    block_q8_1 * q8_dst = nullptr;
+    if constexpr (std::is_same_v<T, float>) {
+        auto & cache = ctx.q8_1_cache;
+        if (cache.next_input == dst && n_embd % MATRIX_ROW_PADDING == 0 && ggml_is_contiguous(dst) &&
+                dst->ne[0] == n_embd && dst->ne[1] == n_tokens && dst->ne[2] == 1 && dst->ne[3] == 1) {
+            q8_dst = cache.reserve(dst, n_embd);
+            if (q8_dst != nullptr) {
+                cache.current = dst;
+                kernel = gated ? dsv4_hc_pre<true, T, true> : dsv4_hc_pre<false, T, true>;
+            }
+        }
+    }
     ggml_cuda_kernel_launch(kernel, launch_params,
             (const T *) x->data, (const T *) weights->data, (T *) dst->data,
             n_embd, hc, n_tokens,
             nbx0 / sizeof(T), nbx1 / sizeof(T), nbx2 / sizeof(T),
             nbw0 / sizeof(T), nbw1 / sizeof(T), nbw2 / sizeof(T),
             nbd0 / sizeof(T), nbd1 / sizeof(T),
-            scale);
+            scale, q8_dst);
 }
 
 void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

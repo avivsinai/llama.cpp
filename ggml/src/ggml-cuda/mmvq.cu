@@ -1660,7 +1660,8 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     // If src0 is a temporary compute buffer, clear any potential padding.
-    if (ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+    const bool temporary_weights = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE;
+    if (temporary_weights) {
         const size_t size_data  = ggml_nbytes(src0);
         const size_t size_alloc = ggml_backend_buffer_get_alloc_size(src0->buffer, src0);
         if (size_alloc > size_data) {
@@ -1671,12 +1672,34 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
-    {
+    auto & q8_cache = ctx.q8_1_cache;
+    const bool cache_input = !temporary_weights && q8_cache.input == src1;
+    const bool cached = cache_input && q8_cache.previous == src1;
+    void * q8_1 = cached ? q8_cache.data : nullptr;
+    if (cache_input && q8_cache.next_input == src1) {
+        const auto src_addr = reinterpret_cast<uintptr_t>(src1->data);
+        const auto dst_addr = reinterpret_cast<uintptr_t>(dst->data);
+        const bool disjoint = src_addr <= dst_addr ? dst_addr - src_addr >= ggml_nbytes(src1) : src_addr - dst_addr >= ggml_nbytes(dst);
+        if (disjoint) {
+            if (!cached) {
+                q8_1 = q8_cache.reserve(src1, ne10_padded);
+            }
+            if (q8_1 != nullptr) {
+                q8_cache.current = src1;
+            }
+        }
+    }
+
+    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
+    if (!cached) {
+        if (q8_1 == nullptr) {
+            src1_q8_1.alloc(ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
+            q8_1 = src1_q8_1.get();
+        }
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        quantize_row_q8_1_cuda(src1->data, src1->type, q8_1, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
@@ -1702,7 +1725,7 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
     mul_mat_vec_q_switch_type(
-        src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
+        src0->data, src0->type, q8_1, ids_d, fusion_local, dst_d, ne00,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);

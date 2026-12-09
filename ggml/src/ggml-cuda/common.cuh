@@ -1469,6 +1469,20 @@ struct ggml_cuda_stream_context;
 // defined in internal-ops.cuh
 struct ggml_cuda_internal_async;
 
+struct ggml_cuda_q8_1_cache {
+    static constexpr size_t capacity = 256 * 1024;
+
+    block_q8_1 * data = nullptr;
+    bool allocation_failed = false;
+    // Tensor identities are local to the current graph evaluation or capture chunk.
+    const ggml_tensor * input = nullptr;
+    const ggml_tensor * next_input = nullptr;
+    const ggml_tensor * previous = nullptr;
+    const ggml_tensor * current = nullptr;
+
+    block_q8_1 * reserve(const ggml_tensor * src, int64_t padded_width);
+};
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1483,6 +1497,7 @@ struct ggml_backend_cuda_context {
 #endif
 
     int curr_stream_no = 0;
+    ggml_cuda_q8_1_cache q8_1_cache;
 
 #ifdef USE_CUDA_GRAPH
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
