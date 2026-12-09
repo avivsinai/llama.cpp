@@ -982,26 +982,20 @@ static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
     const uint32_t bits = x * (x != 0x7F && x != 0xFF); // Convert NaN to 0.0f to match CPU implementation.
     const __hip_fp8_e4m3_fnuz xf = *reinterpret_cast<const __hip_fp8_e4m3_fnuz *>(&bits);
     return static_cast<float>(xf);
-#else
-#if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP)
+#elif defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_ADA_LOVELACE
     const uint32_t bits = x * (x != 0x7F && x != 0xFF); // Convert NaN to 0.0f to match CPU implementation.
     const __nv_fp8_e4m3 xf = *reinterpret_cast<const __nv_fp8_e4m3 *>(&bits);
     return static_cast<float>(xf) / 2;
 #else
-    if (x == 0 || (x == 0x7F && x != 0xFF)) { // Convert NaN to 0.0f
-        return 0.0f;
-    }
-    const int exp = (x >> 3) & 0xF;
-    const int man = x & 0x7;
-    float raw;
-    if (exp == 0) {
-        raw = ldexpf((float) man, -9);
-    } else {
-        raw = ldexpf(1.0f + (float) man / 8.0f, exp - 7);
-    }
-    return static_cast<float>(raw / 2);
-#endif // defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP)
-#endif // defined(GGML_USE_HIP) && defined(CDNA3) && defined(FP8_AVAILABLE) && HIP_VERSION >= 60200000
+    // Branchless IEEE-754 E4M3 -> FP32/2 for pre-Ada GPUs (< sm_89), non-CDNA3 HIP, and MUSA.
+    // Avoids software-emulated __nv_fp8_e4m3 / ldexpf while mapping both NaN codes (0x7F, 0xFF) to +0.0f.
+    const uint32_t u = x & 0x7Fu;
+    const uint32_t sign = uint32_t(x & 0x80u) << 24;
+    const float normal    = __uint_as_float(sign | ((u << 20) + 0x3B800000u));
+    const float subnormal = __uint_as_float(sign | __float_as_uint(float(u) * (1.0f / 1024.0f)));
+    const float val = (u >= 8u) ? normal : subnormal;
+    return (u == 0x7Fu) ? 0.0f : val;
+#endif // defined(GGML_USE_HIP) && defined(CDNA3) && defined(FP8_AVAILABLE)
 }
 
 static __host__ __device__ __forceinline__ float ggml_cuda_f8_e4m3_to_fp32(uint8_t x) {
