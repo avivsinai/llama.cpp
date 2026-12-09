@@ -469,9 +469,16 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1_impl_mmvq(
             const int vil = (vl[j] >> (2*i)) & 0x03030303;
             const int vih = ((vh[j] >> i) << 2) & 0x04040404;
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_DP4A
+            // (vil | vih) - 4 for each byte: bit-exact 2-op unsigned sign-extend avoids a 2nd emulated dp4a
+            const uint32_t q3_raw = (uint32_t) (vil | vih);
+            const int      q3_s   = (int) ((q3_raw + 0x7C7C7C7Cu) ^ 0x80808080u);
+            sumi = ggml_cuda_dp4a(q3_s, u[VDR_Q3_K_Q8_1_MMVQ*i + j], sumi);
+#else
             // (vil | vih) - 4 for each byte, the - 4 is done by the second dp4a
             sumi = ggml_cuda_dp4a(vil | vih,  u[VDR_Q3_K_Q8_1_MMVQ*i + j], sumi); // SIMD dot product
             sumi = ggml_cuda_dp4a(0xFCFCFCFC, u[VDR_Q3_K_Q8_1_MMVQ*i + j], sumi);
+#endif
         }
 
         sumf += d8[i] * (sumi * sc);
@@ -641,9 +648,16 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
             const int vil = (vl[j] >> (4*i)) & 0x0F0F0F0F;
             const int vih = ((vh[j] >> (4*i)) << 4) & 0x30303030;
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_DP4A
+            // (vil | vih) - 32 for each byte: bit-exact 2-op unsigned sign-extend avoids a 2nd emulated dp4a
+            const uint32_t q6_raw = (uint32_t) (vil | vih);
+            const int      q6_s   = (int) ((q6_raw + 0x60606060u) ^ 0x80808080u);
+            sumi = ggml_cuda_dp4a(q6_s, u[VDR_Q6_K_Q8_1_MMVQ*i + j], sumi);
+#else
             // (vil | vih) - 32 for each byte, the - 32 is done by the second dp4a
             sumi = ggml_cuda_dp4a(vil | vih,  u[VDR_Q6_K_Q8_1_MMVQ*i + j], sumi); // SIMD dot product
             sumi = ggml_cuda_dp4a(0xE0E0E0E0, u[VDR_Q6_K_Q8_1_MMVQ*i + j], sumi);
+#endif
         }
 
         sumf += d8[i] * (sumi * sc);
