@@ -455,8 +455,12 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
     }
 
     if (ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_DP4A) {
-        // for MoE, mmq is faster even without native dp4a
-        // TODO: check if cards older than pascal might benefit from this as well
+        // On Maxwell (sm_50..53), dequantize + cuBLAS uses FP32 SGEMM, so MMQ is faster for
+        // routed MoE and small dense batches (ne11 <= 64) while large dense batches stay on cuBLAS.
+        // On Pascal sm_60, keep MMQ for MoE only (dense uses fast FP16 cuBLAS).
+        if (cc >= GGML_CUDA_CC_MAXWELL && cc < GGML_CUDA_CC_PASCAL) {
+            return n_experts > 0 || ne11 <= 64;
+        }
         return cc >= GGML_CUDA_CC_PASCAL && n_experts > 0;
     }
 
