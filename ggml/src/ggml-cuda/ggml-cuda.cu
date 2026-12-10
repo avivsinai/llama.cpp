@@ -1073,6 +1073,112 @@ std::mutex g_planar_mutex;
 std::vector<ggml_cuda_planar_entry> g_planar_entries;
 std::vector<ggml_cuda_planar_excluded_entry> g_planar_excluded;
 std::atomic<int> g_planar_count{0};
+static constexpr int SM52_PLANAR_MAX_BUFS = 32;
+std::atomic<uint64_t> g_planar_buf_seq{0};
+std::atomic<int> g_planar_buf_count{0};
+std::atomic<uintptr_t> g_planar_bufs[SM52_PLANAR_MAX_BUFS];
+std::atomic<int> g_planar_excluded_count{0};
+std::atomic<uint64_t> g_planar_stat_repack_q6{0}, g_planar_stat_repack_q8{0}, g_planar_stat_unrepack{0};
+std::atomic<uint64_t> g_planar_stat_read_guard{0}, g_planar_stat_inv_hit{0}, g_planar_stat_excl_hit{0};
+
+static void sm52_planar_register_stats_once() {
+    static const bool enabled = []() {
+        const char * v = std::getenv("GGML_CUDA_SM52_PLANAR_STATS");
+        if (v && v[0] != '\0' && std::atoi(v) != 0) {
+            std::atexit([]() {
+                fprintf(stderr,
+                    "[sm52-planar] entries=%d bufs=%d repack_q6=%llu repack_q8=%llu unrepack=%llu read_guard_hits=%llu inv_hits=%llu excl_hits=%llu\n",
+                    g_planar_count.load(std::memory_order_relaxed),
+                    g_planar_buf_count.load(std::memory_order_relaxed),
+                    (unsigned long long) g_planar_stat_repack_q6.load(std::memory_order_relaxed),
+                    (unsigned long long) g_planar_stat_repack_q8.load(std::memory_order_relaxed),
+                    (unsigned long long) g_planar_stat_unrepack.load(std::memory_order_relaxed),
+                    (unsigned long long) g_planar_stat_read_guard.load(std::memory_order_relaxed),
+                    (unsigned long long) g_planar_stat_inv_hit.load(std::memory_order_relaxed),
+                    (unsigned long long) g_planar_stat_excl_hit.load(std::memory_order_relaxed));
+            });
+            return true;
+        }
+        return false;
+    }();
+    GGML_UNUSED(enabled);
+}
+
+static void sm52_planar_rebuild_buf_cache_locked() {
+    uintptr_t uniq[SM52_PLANAR_MAX_BUFS];
+    int n = 0;
+    auto add_buf = [&](ggml_backend_buffer_t b) {
+        const uintptr_t p = (uintptr_t) b;
+        if (p == 0 || n >= SM52_PLANAR_MAX_BUFS) return;
+        for (int i = 0; i < n; ++i) {
+            if (uniq[i] == p) return;
+        }
+        uniq[n++] = p;
+    };
+    for (const auto & e : g_planar_entries)  add_buf(e.buffer);
+    for (const auto & e : g_planar_excluded) add_buf(e.buffer);
+    g_planar_excluded_count.store((int) g_planar_excluded.size(), std::memory_order_relaxed);
+    g_planar_buf_seq.fetch_add(1, std::memory_order_acq_rel);
+    for (int i = 0; i < n; ++i) {
+        g_planar_bufs[i].store(uniq[i], std::memory_order_relaxed);
+    }
+    g_planar_buf_count.store(n, std::memory_order_relaxed);
+    g_planar_buf_seq.fetch_add(1, std::memory_order_release);
+}
+
+static inline bool sm52_buffer_has_planar(ggml_backend_buffer_t buffer) {
+    if (buffer == nullptr) {
+        return false;
+    }
+    if (ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+        return false;
+    }
+    const uint64_t seq0 = g_planar_buf_seq.load(std::memory_order_acquire);
+    if ((seq0 & 1u) != 0u) {
+        return true; // concurrent update in progress: fall back to mutex
+    }
+    const int n = g_planar_buf_count.load(std::memory_order_relaxed);
+    if (n == 0) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return g_planar_buf_seq.load(std::memory_order_relaxed) != seq0;
+    }
+    if (n >= SM52_PLANAR_MAX_BUFS) {
+        return true; // overflow fallback: check under mutex
+    }
+    const uintptr_t p = (uintptr_t) buffer;
+    bool found = false;
+    for (int i = 0; i < n; ++i) {
+        if (g_planar_bufs[i].load(std::memory_order_relaxed) == p) {
+            found = true;
+            break;
+        }
+    }
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (g_planar_buf_seq.load(std::memory_order_relaxed) != seq0) {
+        return true; // retry under mutex
+    }
+    return found;
+}
+
+static void sm52_planar_insert_sorted_locked(const ggml_cuda_planar_entry & e) {
+    auto pos = std::lower_bound(g_planar_entries.begin(), g_planar_entries.end(), e.base,
+        [](const ggml_cuda_planar_entry & a, uintptr_t b) { return a.base < b; });
+    g_planar_entries.insert(pos, e);
+    g_planar_count.store((int) g_planar_entries.size(), std::memory_order_relaxed);
+    sm52_planar_rebuild_buf_cache_locked();
+}
+
+static const ggml_cuda_planar_entry * sm52_planar_find_locked(uintptr_t addr) {
+    auto it = std::upper_bound(g_planar_entries.begin(), g_planar_entries.end(), addr,
+        [](uintptr_t a, const ggml_cuda_planar_entry & e) { return a < e.base; });
+    if (it != g_planar_entries.begin()) {
+        --it;
+        if (addr >= it->base && addr < it->end) {
+            return &(*it);
+        }
+    }
+    return nullptr;
+}
 
 __global__ void sm52_repack_q6_k_per_row_kernel(uint8_t * __restrict__ data, int nb, int nrows) {
     const int row = blockIdx.x;
@@ -1215,6 +1321,7 @@ static void sm52_planar_repack_entry_locked(const ggml_cuda_planar_entry & e, in
 }
 
 static void sm52_planar_unrepack_entry_locked(const ggml_cuda_planar_entry & e, int device, cudaStream_t stream) {
+    g_planar_stat_unrepack.fetch_add(1, std::memory_order_relaxed);
     ggml_cuda_set_device(device);
     if (e.type == GGML_TYPE_Q6_K) {
         const size_t row_bytes = (size_t) e.nb * sizeof(block_q6_K);
@@ -1267,16 +1374,15 @@ bool ggml_cuda_planar_lookup(const void * ptr, ggml_type * out_type, int * out_n
     }
     const uintptr_t addr = (uintptr_t) ptr;
     std::lock_guard<std::mutex> lock(g_planar_mutex);
-    for (const auto & e : g_planar_entries) {
-        if (addr >= e.base && addr < e.end) {
-            if (out_type) {
-                *out_type = e.type;
-            }
-            if (out_nb) {
-                *out_nb = e.nb;
-            }
-            return true;
+    const ggml_cuda_planar_entry * e = sm52_planar_find_locked(addr);
+    if (e != nullptr) {
+        if (out_type) {
+            *out_type = e->type;
         }
+        if (out_nb) {
+            *out_nb = e->nb;
+        }
+        return true;
     }
     return false;
 }
@@ -1341,9 +1447,11 @@ bool ggml_cuda_planar_q8_0_eligible(const ggml_tensor * src0, int device) {
     if (src0_addr + ggml_nbytes(src0) > root_addr + root_nbytes) {
         return false;
     }
-    std::lock_guard<std::mutex> lock(g_planar_mutex);
-    if (sm52_planar_is_excluded_locked(root->buffer, root_addr, root_addr + root_nbytes)) {
-        return false;
+    if (g_planar_excluded_count.load(std::memory_order_relaxed) > 0) {
+        std::lock_guard<std::mutex> lock(g_planar_mutex);
+        if (sm52_planar_is_excluded_locked(root->buffer, root_addr, root_addr + root_nbytes)) {
+            return false;
+        }
     }
     return true;
 }
@@ -1389,12 +1497,12 @@ bool ggml_cuda_planar_q6k_maybe_repack(const ggml_tensor * src0, int device, cud
     if (sm52_planar_is_excluded_locked(root->buffer, root_addr, root_addr + root_nbytes)) {
         return false;
     }
-    for (const auto & e : g_planar_entries) {
-        if (src0_addr >= e.base && src0_addr < e.end) {
-            return e.type == GGML_TYPE_Q6_K && e.nb == nb;
-        }
+    if (const ggml_cuda_planar_entry * existing = sm52_planar_find_locked(src0_addr)) {
+        return existing->type == GGML_TYPE_Q6_K && existing->nb == nb;
     }
 
+    sm52_planar_register_stats_once();
+    g_planar_stat_repack_q6.fetch_add(1, std::memory_order_relaxed);
     sm52_repack_q6_k_per_row_kernel<<<(unsigned) root->ne[1], 128, row_bytes, stream>>>(
         (uint8_t *) root->data, nb, (int) root->ne[1]);
     CUDA_CHECK(cudaGetLastError());
@@ -1407,8 +1515,7 @@ bool ggml_cuda_planar_q6k_maybe_repack(const ggml_tensor * src0, int device, cud
     e.nb     = nb;
     e.nrows  = (int) root->ne[1];
     e.device = device;
-    g_planar_entries.push_back(e);
-    g_planar_count.store((int) g_planar_entries.size(), std::memory_order_relaxed);
+    sm52_planar_insert_sorted_locked(e);
     return true;
 }
 
@@ -1427,12 +1534,12 @@ bool ggml_cuda_planar_q8_0_maybe_repack(const ggml_tensor * src0, int device, cu
     if (sm52_planar_is_excluded_locked(root->buffer, root_addr, root_addr + root_nbytes)) {
         return false;
     }
-    for (const auto & e : g_planar_entries) {
-        if (src0_addr >= e.base && src0_addr < e.end) {
-            return e.type == GGML_TYPE_Q8_0 && e.nb == nb;
-        }
+    if (const ggml_cuda_planar_entry * existing = sm52_planar_find_locked(src0_addr)) {
+        return existing->type == GGML_TYPE_Q8_0 && existing->nb == nb;
     }
 
+    sm52_planar_register_stats_once();
+    g_planar_stat_repack_q8.fetch_add(1, std::memory_order_relaxed);
     sm52_repack_q8_0_per_row_kernel<<<(unsigned) root->ne[1], 128, row_bytes, stream>>>(
         (uint8_t *) root->data, nb, (int) root->ne[1]);
     CUDA_CHECK(cudaGetLastError());
@@ -1445,13 +1552,12 @@ bool ggml_cuda_planar_q8_0_maybe_repack(const ggml_tensor * src0, int device, cu
     e.nb     = nb;
     e.nrows  = (int) root->ne[1];
     e.device = device;
-    g_planar_entries.push_back(e);
-    g_planar_count.store((int) g_planar_entries.size(), std::memory_order_relaxed);
+    sm52_planar_insert_sorted_locked(e);
     return true;
 }
 
 void ggml_cuda_planar_invalidate_buffer(ggml_backend_buffer_t buffer) {
-    if (g_planar_count.load(std::memory_order_relaxed) == 0 && g_planar_excluded.empty()) {
+    if (!sm52_buffer_has_planar(buffer)) {
         return;
     }
     std::lock_guard<std::mutex> lock(g_planar_mutex);
@@ -1472,26 +1578,32 @@ void ggml_cuda_planar_invalidate_buffer(ggml_backend_buffer_t buffer) {
         }
     }
     g_planar_count.store((int) g_planar_entries.size(), std::memory_order_relaxed);
+    sm52_planar_rebuild_buf_cache_locked();
 }
 
 // Invalidate only planar entries overlapping [ptr, ptr+size) in `buffer` (preserves untouched sibling tensors).
 // If the write only partially covers an existing planar entry, unrepacks it first so surviving bytes remain standard.
-static void ggml_cuda_planar_invalidate_range(
+static bool ggml_cuda_planar_invalidate_range(
         ggml_backend_buffer_t buffer, const void * ptr, size_t size, int device, cudaStream_t stream) {
-    if ((g_planar_count.load(std::memory_order_relaxed) == 0 && g_planar_excluded.empty()) || ptr == nullptr || size == 0) {
-        return;
+    if (!sm52_buffer_has_planar(buffer) || ptr == nullptr || size == 0) {
+        return false;
     }
     const uintptr_t lo = (uintptr_t) ptr;
     const uintptr_t hi = lo + size;
+    bool did_unrepack = false;
+    bool changed = false;
     std::lock_guard<std::mutex> lock(g_planar_mutex);
     auto it = g_planar_entries.begin();
     while (it != g_planar_entries.end()) {
         if (it->buffer == buffer && lo < it->end && hi > it->base) {
+            g_planar_stat_inv_hit.fetch_add(1, std::memory_order_relaxed);
             const bool partial = (lo > it->base) || (hi < it->end);
             if (partial) {
                 sm52_planar_unrepack_entry_locked(*it, device, stream);
+                did_unrepack = true;
             }
             it = g_planar_entries.erase(it);
+            changed = true;
         } else {
             ++it;
         }
@@ -1500,11 +1612,16 @@ static void ggml_cuda_planar_invalidate_range(
     while (ex_it != g_planar_excluded.end()) {
         if (ex_it->buffer == buffer && lo < ex_it->end && hi > ex_it->base) {
             ex_it = g_planar_excluded.erase(ex_it);
+            changed = true;
         } else {
             ++ex_it;
         }
     }
-    g_planar_count.store((int) g_planar_entries.size(), std::memory_order_relaxed);
+    if (changed) {
+        g_planar_count.store((int) g_planar_entries.size(), std::memory_order_relaxed);
+        sm52_planar_rebuild_buf_cache_locked();
+    }
+    return did_unrepack;
 }
 
 // Temporarily unrepacks overlapping planar entries for host/device readback, then restores them
@@ -1515,7 +1632,7 @@ struct ggml_cuda_planar_read_guard {
     cudaStream_t stream = nullptr;
 
     void prepare(ggml_backend_buffer_t buffer, const void * ptr, size_t size, int dev, cudaStream_t st) {
-        if (g_planar_count.load(std::memory_order_relaxed) == 0 || ptr == nullptr || size == 0) {
+        if (!sm52_buffer_has_planar(buffer) || ptr == nullptr || size == 0) {
             return;
         }
         const uintptr_t lo = (uintptr_t) ptr;
@@ -1531,6 +1648,7 @@ struct ggml_cuda_planar_read_guard {
                     }
                 }
                 if (!already) {
+                    g_planar_stat_read_guard.fetch_add(1, std::memory_order_relaxed);
                     sm52_planar_unrepack_entry_locked(e, dev, st);
                     saved.push_back(e);
                     device = dev;
@@ -1557,46 +1675,57 @@ struct ggml_cuda_planar_read_guard {
 };
 
 void ggml_cuda_planar_unrepack_for_read(ggml_backend_buffer_t buffer, const void * ptr, size_t size, int device, cudaStream_t stream) {
-    if (g_planar_count.load(std::memory_order_relaxed) == 0 || ptr == nullptr || size == 0) {
+    if (!sm52_buffer_has_planar(buffer) || ptr == nullptr || size == 0) {
         return;
     }
     const uintptr_t lo = (uintptr_t) ptr;
     const uintptr_t hi = lo + size;
+    bool changed = false;
     std::lock_guard<std::mutex> lock(g_planar_mutex);
     auto it = g_planar_entries.begin();
     while (it != g_planar_entries.end()) {
         if (it->buffer == buffer && lo < it->end && hi > it->base) {
             sm52_planar_unrepack_entry_locked(*it, device, stream);
             it = g_planar_entries.erase(it);
+            changed = true;
         } else {
             ++it;
         }
     }
-    g_planar_count.store((int) g_planar_entries.size(), std::memory_order_relaxed);
+    if (changed) {
+        g_planar_count.store((int) g_planar_entries.size(), std::memory_order_relaxed);
+        sm52_planar_rebuild_buf_cache_locked();
+    }
 }
 
 void ggml_cuda_planar_unrepack_and_exclude(const ggml_tensor * tensor, int device, cudaStream_t stream) {
-    if (g_planar_count.load(std::memory_order_relaxed) == 0 || tensor == nullptr || tensor->data == nullptr) {
+    if (tensor == nullptr || tensor->data == nullptr) {
         return;
     }
     const ggml_tensor * root = tensor->view_src ? tensor->view_src : tensor;
-    if (root->buffer == nullptr) {
+    if (!sm52_buffer_has_planar(root->buffer)) {
         return;
     }
     const uintptr_t lo = (uintptr_t) tensor->data;
     const uintptr_t hi = lo + ggml_nbytes(tensor);
+    bool changed = false;
     std::lock_guard<std::mutex> lock(g_planar_mutex);
     auto it = g_planar_entries.begin();
     while (it != g_planar_entries.end()) {
         if (it->buffer == root->buffer && lo < it->end && hi > it->base) {
+            g_planar_stat_excl_hit.fetch_add(1, std::memory_order_relaxed);
             sm52_planar_unrepack_entry_locked(*it, device, stream);
             g_planar_excluded.push_back({it->buffer, it->base, it->end});
             it = g_planar_entries.erase(it);
+            changed = true;
         } else {
             ++it;
         }
     }
-    g_planar_count.store((int) g_planar_entries.size(), std::memory_order_relaxed);
+    if (changed) {
+        g_planar_count.store((int) g_planar_entries.size(), std::memory_order_relaxed);
+        sm52_planar_rebuild_buf_cache_locked();
+    }
 }
 
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
@@ -1741,13 +1870,16 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
-    for (size_t i = 0; i < n_tensors; i++) {
-        if (sizes[i] > 0) {
-            ggml_cuda_planar_invalidate_range(buffer, (const char *) tensors[i]->data + offsets[i], sizes[i], ctx->device, cudaStreamPerThread);
+    if (sm52_buffer_has_planar(buffer)) {
+        bool did_unrepack = false;
+        for (size_t i = 0; i < n_tensors; i++) {
+            if (sizes[i] > 0) {
+                did_unrepack |= ggml_cuda_planar_invalidate_range(buffer, (const char *) tensors[i]->data + offsets[i], sizes[i], ctx->device, cudaStreamPerThread);
+            }
         }
-    }
-    if (g_planar_count.load(std::memory_order_relaxed) > 0) {
-        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        if (did_unrepack) {
+            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        }
     }
 
     if (!ggml_cuda_pinned_memory_disabled() &&
@@ -1775,17 +1907,21 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
 
     ggml_cuda_set_device(ctx->device);
     ggml_cuda_planar_read_guard planar_guard;
-    for (size_t i = 0; i < n_tensors; i++) {
-        planar_guard.prepare(buffer, (const char *) tensors[i]->data + offsets[i], sizes[i], ctx->device, cudaStreamPerThread);
-    }
-    if (!planar_guard.saved.empty()) {
-        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    if (sm52_buffer_has_planar(buffer)) {
+        for (size_t i = 0; i < n_tensors; i++) {
+            planar_guard.prepare(buffer, (const char *) tensors[i]->data + offsets[i], sizes[i], ctx->device, cudaStreamPerThread);
+        }
+        if (!planar_guard.saved.empty()) {
+            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        }
     }
 
     if (!ggml_cuda_pinned_memory_disabled() &&
             ggml_cuda_get_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
-        planar_guard.restore();
-        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        if (!planar_guard.saved.empty()) {
+            planar_guard.restore();
+            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        }
         return;
     }
 
