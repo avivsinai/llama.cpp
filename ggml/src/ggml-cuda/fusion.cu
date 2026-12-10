@@ -9,6 +9,7 @@
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
+#include "planar-q6k.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
 #include "rope.cuh"
@@ -285,7 +286,16 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     }
 
     // The batch size checks are done here, not in ggml_cuda_mul_mat_q_fusion_matches.
-    const ggml_tensor * x_up = up->src[0];
+    const ggml_tensor * x_up   = up->src[0];
+    const ggml_tensor * x_gate = gate->src[0];
+    if ((x_up->type == GGML_TYPE_Q6_K && ggml_cuda_planar_q6k_lookup(x_up->data)) ||
+        (x_gate->type == GGML_TYPE_Q6_K && ggml_cuda_planar_q6k_lookup(x_gate->data))) {
+        return false;
+    }
+    if (x_up->type == GGML_TYPE_Q8_0 &&
+        ggml_cuda_planar_q8_0_lookup(x_up->data) != ggml_cuda_planar_q8_0_lookup(x_gate->data)) {
+        return false;
+    }
     const ggml_tensor * y    = up->src[1];
     const int           cc   = ggml_cuda_info().devices[device].cc;
 
