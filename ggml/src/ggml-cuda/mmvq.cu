@@ -1421,9 +1421,29 @@ static __global__ void mul_mat_vec_q8_0_sm52_hoist(
         dst = fusion.shared_dst;
     }
 
-    const uint32_t channel_x  = shared_expert ? 0 : (ids ? ids[channel_dst] : fastdiv(channel_dst, channel_ratio));
-    const uint32_t channel_y  = ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
     const uint32_t sample_dst = blockIdx.z;
+    uint32_t channel_x;
+    if (shared_expert) {
+        channel_x = 0;
+    } else if (ids) {
+        const int32_t id = ids[channel_dst];
+        if (id < 0) {
+            if (threadIdx.x == 0) {
+                float * dst_row = dst + sample_dst * stride_sample_dst + channel_dst * stride_channel_dst + row0;
+#pragma unroll
+                for (int i = 0; i < c_rows_per_warp; ++i) {
+                    if (row0 + i < nrows_x) {
+                        dst_row[i] = 0.0f;
+                    }
+                }
+            }
+            return;
+        }
+        channel_x = (uint32_t) id;
+    } else {
+        channel_x = fastdiv(channel_dst, channel_ratio);
+    }
+    const uint32_t channel_y  = ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
     const uint32_t sample_x   = fastdiv(sample_dst, sample_ratio);
     const uint32_t sample_y   = sample_dst;
 
@@ -1619,9 +1639,29 @@ static __global__ void mul_mat_vec_q_sm52_wpr(
         dst = fusion.shared_dst;
     }
 
-    const uint32_t channel_x  = shared_expert ? 0 : (ids ? ids[channel_dst] : fastdiv(channel_dst, channel_ratio));
-    const uint32_t channel_y  = ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
     const uint32_t sample_dst = blockIdx.z;
+    uint32_t channel_x;
+    if (shared_expert) {
+        channel_x = 0;
+    } else if (ids) {
+        const int32_t id = ids[channel_dst];
+        if (id < 0) {
+            if (threadIdx.x == 0) {
+                float * dst_row = dst + sample_dst * stride_sample_dst + channel_dst * stride_channel_dst + row0;
+#pragma unroll
+                for (int i = 0; i < c_rows_per_warp; ++i) {
+                    if (row0 + i < nrows_x) {
+                        dst_row[i] = 0.0f;
+                    }
+                }
+            }
+            return;
+        }
+        channel_x = (uint32_t) id;
+    } else {
+        channel_x = fastdiv(channel_dst, channel_ratio);
+    }
+    const uint32_t channel_y  = ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
     const uint32_t sample_x   = fastdiv(sample_dst, sample_ratio);
     const uint32_t sample_y   = sample_dst;
 
@@ -1902,9 +1942,29 @@ static __global__ void mul_mat_vec_q4k_sm52_hoist(
         dst = fusion.shared_dst;
     }
 
-    const uint32_t channel_x  = shared_expert ? 0 : (ids ? ids[channel_dst] : fastdiv(channel_dst, channel_ratio));
-    const uint32_t channel_y  = ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
     const uint32_t sample_dst = blockIdx.z;
+    uint32_t channel_x;
+    if (shared_expert) {
+        channel_x = 0;
+    } else if (ids) {
+        const int32_t id = ids[channel_dst];
+        if (id < 0) {
+            if (threadIdx.x == 0) {
+                float * dst_row = dst + sample_dst * stride_sample_dst + channel_dst * stride_channel_dst + row0;
+#pragma unroll
+                for (int i = 0; i < c_rows_per_warp; ++i) {
+                    if (row0 + i < nrows_x) {
+                        dst_row[i] = 0.0f;
+                    }
+                }
+            }
+            return;
+        }
+        channel_x = (uint32_t) id;
+    } else {
+        channel_x = fastdiv(channel_dst, channel_ratio);
+    }
+    const uint32_t channel_y  = ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
     const uint32_t sample_x   = fastdiv(sample_dst, sample_ratio);
     const uint32_t sample_y   = sample_dst;
 
