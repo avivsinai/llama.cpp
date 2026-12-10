@@ -44,7 +44,7 @@ static __global__ void dequantize_block(const void * __restrict__ vx, dst_t * __
 template <bool need_check, bool has_rows>
 static __global__ void dequantize_block_q8_0_f16(const void * __restrict__ vx, half * __restrict__ y, const int64_t k,
         const int32_t * __restrict__ rows, const int64_t n_rows) {
-#if __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL
+#if __CUDA_ARCH__ >= 500
     constexpr int nint = CUDA_Q8_0_NE_ALIGN/sizeof(int) + WARP_SIZE;
 
     const int64_t i01   = has_rows && blockIdx.x < n_rows ? rows[blockIdx.x] : 0;
@@ -82,12 +82,17 @@ static __global__ void dequantize_block_q8_0_f16(const void * __restrict__ vx, h
         const half    d = *b0;
         const char2  qs = ((const char2 *) (b0 + 1))[threadIdx.x % (QK8_0/2)];
 
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL
         y2[iy/2 + threadIdx.x] = __hmul2(make_half2(qs.x, qs.y), __half2half2(d));
+#else
+        const float df = __half2float(d);
+        y2[iy/2 + threadIdx.x] = __float22half2_rn(make_float2(df * float(qs.x), df * float(qs.y)));
+#endif
     }
 #else
     GGML_UNUSED_VARS(vx, y, k, rows, n_rows);
     NO_DEVICE_CODE;
-#endif // __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL
+#endif // __CUDA_ARCH__ >= 500
 }
 
 template<typename dst_t>
@@ -596,11 +601,13 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
             return dequantize_block_cont_cuda<QK5_0, QR5_0, dequantize_q5_0>;
         case GGML_TYPE_Q5_1:
             return dequantize_block_cont_cuda<QK5_1, QR5_1, dequantize_q5_1>;
-        case GGML_TYPE_Q8_0:
-            if (fp16_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+        case GGML_TYPE_Q8_0: {
+            const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+            if (fp16_available(cc) || (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 500)) {
                 return dequantize_block_q8_0_f16_cuda;
             }
             return dequantize_block_cont_cuda<QK8_0, QR8_0, dequantize_q8_0>;
+        }
         case GGML_TYPE_Q2_K:
             return dequantize_row_q2_K_cuda;
         case GGML_TYPE_Q3_K:
@@ -704,7 +711,8 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
 }
 
 to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type) {
-    if (type == GGML_TYPE_Q8_0 && fp16_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    if (type == GGML_TYPE_Q8_0 && (fp16_available(cc) || (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 500))) {
         return dequantize_block_q8_0_f16_rows_cuda;
     }
     return nullptr;
