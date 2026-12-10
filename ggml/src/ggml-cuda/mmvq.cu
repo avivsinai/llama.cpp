@@ -1318,6 +1318,18 @@ static __device__ __forceinline__ int sm52_dp4a_prepacked(uint32_t a, const sm52
 #endif
 }
 
+static __device__ __forceinline__ int sm52_dp4a_unpacked(const sm52_u4_unpacked & ua, const sm52_u4_unpacked & ub, int c) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 500 && __CUDA_ARCH__ < GGML_CUDA_CC_DP4A
+    asm("mad.wide.s16 %0, %1, %2, %0;" : "+r"(c) : "h"(ua.b0), "h"(ub.b0));
+    asm("mad.wide.s16 %0, %1, %2, %0;" : "+r"(c) : "h"(ua.b1), "h"(ub.b1));
+    asm("mad.wide.s16 %0, %1, %2, %0;" : "+r"(c) : "h"(ua.b2), "h"(ub.b2));
+    asm("mad.wide.s16 %0, %1, %2, %0;" : "+r"(c) : "h"(ua.b3), "h"(ub.b3));
+    return c;
+#else
+    return c + (int)ua.b0 * (int)ub.b0 + (int)ua.b1 * (int)ub.b1 + (int)ua.b2 * (int)ub.b2 + (int)ua.b3 * (int)ub.b3;
+#endif
+}
+
 // Zero-divergence __ldg block_q8_0 loader: uses Maxwell unified Texture/RO L1 coalescer
 // for arbitrary 2-byte aligned block_q8_0 rows without warp divergence or shuffle barriers.
 static __device__ __forceinline__ void sm52_q8_0_load_nodiv(
@@ -1537,6 +1549,142 @@ static __global__ void mul_mat_vec_q8_0_sm52_hoist(
         }
     }
     GGML_UNUSED_VARS(stride_col_dst, tmp_gate);
+}
+
+// Specialized Q8_0 WPR batch hoisted Maxwell kernel for ncols_dst = 2..6 (MTP verify & multi-slot decode).
+// Uses __ldg coalesced loads and splits qs[0..3] / qs[4..7] into two phases so both x rows and y cols
+// are prmt-unpacked ONCE (4*(rpw + ncols_dst) prmt instead of 8*rpw*ncols_dst) with minimal register pressure.
+template <int c_ncols_dst, int c_nwarps, int c_rows_per_warp>
+__launch_bounds__(c_nwarps * 32, 2)
+static __global__ void mul_mat_vec_q8_0_sm52_batch_hoist(
+        const void * __restrict__ vx, const void * __restrict__ vy,
+        float * __restrict__ dst,
+        const uint32_t ncols_x, const uint32_t nrows_x,
+        const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
+        const uint3 channel_ratio, const uint32_t stride_channel_x,
+        const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
+        const uint3 sample_ratio, const uint32_t stride_sample_x,
+        const uint32_t stride_sample_y, const uint32_t stride_sample_dst) {
+
+    const uint32_t row0 = (blockIdx.x * c_nwarps + threadIdx.y) * c_rows_per_warp;
+    if (row0 >= nrows_x) {
+        return;
+    }
+
+    const int blocks_per_row_x = ncols_x / QK8_0;
+    constexpr int blocks_per_iter = 8; // 32 lanes / 4 lanes-per-block
+
+    const uint32_t channel_dst = blockIdx.y;
+    const uint32_t channel_x   = fastdiv(channel_dst, channel_ratio);
+    const uint32_t channel_y   = channel_dst;
+    const uint32_t sample_dst  = blockIdx.z;
+    const uint32_t sample_x    = fastdiv(sample_dst, sample_ratio);
+    const uint32_t sample_y    = sample_dst;
+
+    const block_q8_0 * x_base = ((const block_q8_0 *) vx) + sample_x * stride_sample_x + channel_x * stride_channel_x + row0 * stride_row_x;
+    const block_q8_1 * y_base = ((const block_q8_1 *) vy) + sample_y * stride_sample_y + channel_y * stride_channel_y;
+
+    const int kbx0  = threadIdx.x >> 2; // 0..7
+    const int lane4 = threadIdx.x & 3;  // 0..3
+    const int kqs   = lane4 << 1;       // 0, 2, 4, 6
+
+    float tmp[c_ncols_dst][c_rows_per_warp] = {{0.0f}};
+
+    if (row0 + c_rows_per_warp <= nrows_x) {
+        const block_q8_0 * bx_rows[c_rows_per_warp];
+#pragma unroll
+        for (int i = 0; i < c_rows_per_warp; ++i) {
+            bx_rows[i] = x_base + i * stride_row_x + kbx0;
+        }
+        for (int kbx = kbx0; kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+            uint32_t rv0[c_rows_per_warp], rv1[c_rows_per_warp];
+            float rd_x[c_rows_per_warp];
+#pragma unroll
+            for (int i = 0; i < c_rows_per_warp; ++i) {
+                sm52_q8_0_load_nodiv(bx_rows[i], kqs, rv0[i], rv1[i], rd_x[i]);
+                bx_rows[i] += blocks_per_iter;
+            }
+            uint32_t ry0[c_ncols_dst], ry1[c_ncols_dst];
+            float d8_1[c_ncols_dst];
+#pragma unroll
+            for (int j = 0; j < c_ncols_dst; ++j) {
+                const block_q8_1 * bq8_1 = y_base + j * stride_col_y + kbx;
+                ry0[j]  = __ldg((const uint32_t *) bq8_1->qs + kqs + 0);
+                ry1[j]  = __ldg((const uint32_t *) bq8_1->qs + kqs + 1);
+                d8_1[j] = __low2float(__ldg(&bq8_1->ds));
+            }
+
+            int sumi[c_ncols_dst][c_rows_per_warp];
+            sm52_u4_unpacked ux[c_rows_per_warp];
+#pragma unroll
+            for (int i = 0; i < c_rows_per_warp; ++i) {
+                ux[i] = sm52_unpack_s8x4(rv0[i]);
+            }
+#pragma unroll
+            for (int j = 0; j < c_ncols_dst; ++j) {
+                const sm52_u4_unpacked uy = sm52_unpack_s8x4(ry0[j]);
+#pragma unroll
+                for (int i = 0; i < c_rows_per_warp; ++i) {
+                    sumi[j][i] = sm52_dp4a_unpacked(ux[i], uy, 0);
+                }
+            }
+
+#pragma unroll
+            for (int i = 0; i < c_rows_per_warp; ++i) {
+                ux[i] = sm52_unpack_s8x4(rv1[i]);
+            }
+#pragma unroll
+            for (int j = 0; j < c_ncols_dst; ++j) {
+                const sm52_u4_unpacked uy = sm52_unpack_s8x4(ry1[j]);
+#pragma unroll
+                for (int i = 0; i < c_rows_per_warp; ++i) {
+                    const int s = sm52_dp4a_unpacked(ux[i], uy, sumi[j][i]);
+                    tmp[j][i] += (rd_x[i] * d8_1[j]) * float(s);
+                }
+            }
+        }
+    } else {
+        for (int kbx = kbx0; kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+            uint32_t ry0[c_ncols_dst], ry1[c_ncols_dst];
+            float d8_1[c_ncols_dst];
+#pragma unroll
+            for (int j = 0; j < c_ncols_dst; ++j) {
+                const block_q8_1 * bq8_1 = y_base + j * stride_col_y + kbx;
+                ry0[j]  = __ldg((const uint32_t *) bq8_1->qs + kqs + 0);
+                ry1[j]  = __ldg((const uint32_t *) bq8_1->qs + kqs + 1);
+                d8_1[j] = __low2float(__ldg(&bq8_1->ds));
+            }
+#pragma unroll
+            for (int i = 0; i < c_rows_per_warp; ++i) {
+                if (row0 + i < nrows_x) {
+                    uint32_t v0, v1;
+                    float d_x;
+                    sm52_q8_0_load_nodiv(x_base + i * stride_row_x + kbx, kqs, v0, v1, d_x);
+                    const sm52_u4_unpacked ux0 = sm52_unpack_s8x4(v0);
+                    const sm52_u4_unpacked ux1 = sm52_unpack_s8x4(v1);
+#pragma unroll
+                    for (int j = 0; j < c_ncols_dst; ++j) {
+                        int s = sm52_dp4a_unpacked(ux0, sm52_unpack_s8x4(ry0[j]), 0);
+                        s     = sm52_dp4a_unpacked(ux1, sm52_unpack_s8x4(ry1[j]), s);
+                        tmp[j][i] += (d_x * d8_1[j]) * float(s);
+                    }
+                }
+            }
+        }
+    }
+
+    float * dst_base = dst + sample_dst * stride_sample_dst + channel_dst * stride_channel_dst + row0;
+
+#pragma unroll
+    for (int j = 0; j < c_ncols_dst; ++j) {
+#pragma unroll
+        for (int i = 0; i < c_rows_per_warp; ++i) {
+            tmp[j][i] = warp_reduce_sum<32>(tmp[j][i]);
+            if (threadIdx.x == 0 && row0 + i < nrows_x) {
+                dst_base[j * stride_col_dst + i] = tmp[j][i];
+            }
+        }
+    }
 }
 
 template <ggml_type type, int c_nwarps, int c_rows_per_warp, bool has_fusion>
@@ -2388,6 +2536,20 @@ static void mul_mat_vec_q_switch_ncols_dst(
         case 2: {
             const int sm52_wpr_b = get_sm52_wpr_mode();
             if (!has_ids && sm52_wpr_b >= 1 && fusion.gate == nullptr && fusion.x_bias == nullptr && fusion.gate_bias == nullptr && fusion.x_scale == nullptr && fusion.gate_scale == nullptr) {
+                if constexpr (type == GGML_TYPE_Q8_0) {
+                    if (get_sm52_q8_0_hoist_mode() != 0 && nrows_x <= 512) {
+                        constexpr int nw = 2, rpw = 2;
+                        const int nblocks = (nrows_x + nw * rpw - 1) / (nw * rpw);
+                        const dim3 grid(nblocks, nchannels_dst, nsamples_dst);
+                        const dim3 block(32, nw, 1);
+                        const ggml_cuda_kernel_launch_params lp(grid, block, 0, stream);
+                        ggml_cuda_kernel_launch(mul_mat_vec_q8_0_sm52_batch_hoist<2, nw, rpw>, lp,
+                            vx, vy, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst,
+                            channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                            sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst);
+                        break;
+                    }
+                }
                 constexpr int nw = 4;
                 constexpr int rpw = (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1 ||
                                      type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1 ||
@@ -2412,6 +2574,20 @@ static void mul_mat_vec_q_switch_ncols_dst(
         case 3: {
             const int sm52_wpr_b = get_sm52_wpr_mode();
             if (!has_ids && sm52_wpr_b >= 1 && fusion.gate == nullptr && fusion.x_bias == nullptr && fusion.gate_bias == nullptr && fusion.x_scale == nullptr && fusion.gate_scale == nullptr) {
+                if constexpr (type == GGML_TYPE_Q8_0) {
+                    if (get_sm52_q8_0_hoist_mode() != 0 && nrows_x <= 512) {
+                        constexpr int nw = 2, rpw = 2;
+                        const int nblocks = (nrows_x + nw * rpw - 1) / (nw * rpw);
+                        const dim3 grid(nblocks, nchannels_dst, nsamples_dst);
+                        const dim3 block(32, nw, 1);
+                        const ggml_cuda_kernel_launch_params lp(grid, block, 0, stream);
+                        ggml_cuda_kernel_launch(mul_mat_vec_q8_0_sm52_batch_hoist<3, nw, rpw>, lp,
+                            vx, vy, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst,
+                            channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                            sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst);
+                        break;
+                    }
+                }
                 constexpr int nw = 4;
                 constexpr int rpw = (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1 ||
                                      type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1 ||
@@ -2436,6 +2612,20 @@ static void mul_mat_vec_q_switch_ncols_dst(
         case 4: {
             const int sm52_wpr_b = get_sm52_wpr_mode();
             if (!has_ids && sm52_wpr_b >= 1 && fusion.gate == nullptr && fusion.x_bias == nullptr && fusion.gate_bias == nullptr && fusion.x_scale == nullptr && fusion.gate_scale == nullptr) {
+                if constexpr (type == GGML_TYPE_Q8_0) {
+                    if (get_sm52_q8_0_hoist_mode() != 0 && nrows_x <= 512) {
+                        constexpr int nw = 2, rpw = 2;
+                        const int nblocks = (nrows_x + nw * rpw - 1) / (nw * rpw);
+                        const dim3 grid(nblocks, nchannels_dst, nsamples_dst);
+                        const dim3 block(32, nw, 1);
+                        const ggml_cuda_kernel_launch_params lp(grid, block, 0, stream);
+                        ggml_cuda_kernel_launch(mul_mat_vec_q8_0_sm52_batch_hoist<4, nw, rpw>, lp,
+                            vx, vy, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst,
+                            channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                            sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst);
+                        break;
+                    }
+                }
                 constexpr int nw = 4;
                 constexpr int rpw = (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1 ||
                                      type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1 ||
@@ -2460,6 +2650,21 @@ static void mul_mat_vec_q_switch_ncols_dst(
         case 5: {
             const int sm52_wpr_b = get_sm52_wpr_mode();
             if (!has_ids && sm52_wpr_b >= 1 && fusion.gate == nullptr && fusion.x_bias == nullptr && fusion.gate_bias == nullptr && fusion.x_scale == nullptr && fusion.gate_scale == nullptr) {
+                if constexpr (type == GGML_TYPE_Q8_0) {
+                    const int q8_hoist = get_sm52_q8_0_hoist_mode();
+                    if (q8_hoist != 0) {
+                        constexpr int nw = 2, rpw = 2;
+                        const int nblocks = (nrows_x + nw * rpw - 1) / (nw * rpw);
+                        const dim3 grid(nblocks, nchannels_dst, nsamples_dst);
+                        const dim3 block(32, nw, 1);
+                        const ggml_cuda_kernel_launch_params lp(grid, block, 0, stream);
+                        ggml_cuda_kernel_launch(mul_mat_vec_q8_0_sm52_batch_hoist<5, nw, rpw>, lp,
+                            vx, vy, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst,
+                            channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                            sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst);
+                        break;
+                    }
+                }
                 constexpr int nw = 4;
                 constexpr int rpw = 1;
                 const int nblocks = (nrows_x + nw * rpw - 1) / (nw * rpw);
@@ -2482,6 +2687,21 @@ static void mul_mat_vec_q_switch_ncols_dst(
         case 6: {
             const int sm52_wpr_b = get_sm52_wpr_mode();
             if (!has_ids && sm52_wpr_b >= 1 && fusion.gate == nullptr && fusion.x_bias == nullptr && fusion.gate_bias == nullptr && fusion.x_scale == nullptr && fusion.gate_scale == nullptr) {
+                if constexpr (type == GGML_TYPE_Q8_0) {
+                    const int q8_hoist = get_sm52_q8_0_hoist_mode();
+                    if (q8_hoist != 0) {
+                        constexpr int nw = 2, rpw = 2;
+                        const int nblocks = (nrows_x + nw * rpw - 1) / (nw * rpw);
+                        const dim3 grid(nblocks, nchannels_dst, nsamples_dst);
+                        const dim3 block(32, nw, 1);
+                        const ggml_cuda_kernel_launch_params lp(grid, block, 0, stream);
+                        ggml_cuda_kernel_launch(mul_mat_vec_q8_0_sm52_batch_hoist<6, nw, rpw>, lp,
+                            vx, vy, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst,
+                            channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                            sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst);
+                        break;
+                    }
+                }
                 constexpr int nw = 4;
                 constexpr int rpw = 1;
                 const int nblocks = (nrows_x + nw * rpw - 1) / (nw * rpw);
