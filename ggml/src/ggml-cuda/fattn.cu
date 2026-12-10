@@ -905,8 +905,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // If there are no tensor cores available, use the generic tile kernel:
     if (can_use_vector_kernel) {
         const bool quantized = ggml_is_quantized(K->type) || ggml_is_quantized(V->type);
+        const bool can_dequant_rows =
+            (!ggml_is_quantized(K->type) || ggml_get_to_fp16_rows_cuda(K->type)) &&
+            (!ggml_is_quantized(V->type) || ggml_get_to_fp16_rows_cuda(V->type));
         const bool sparse_tile = gqa_opt_applies && tile_kernel == BEST_FATTN_KERNEL_TILE &&
-            (!quantized || (ggml_get_to_fp16_rows_cuda(K->type) && ggml_get_to_fp16_rows_cuda(V->type))) &&
+            can_dequant_rows &&
             ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, K->ne[0], V->ne[0]);
         if (sparse_tile) {
             return BEST_FATTN_KERNEL_TILE;
