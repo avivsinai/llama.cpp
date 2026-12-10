@@ -117,8 +117,10 @@ void ggml_cuda_flash_attn_ext_compact_mask(
     const dim3 block_dim(256, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params(blocks_num, block_dim, 0, stream);
     // the last group of queries is partial only if ncols1 does not divide n_queries
-    GGML_ASSERT(ncols1 == 1 || ncols1 == 8);
+    GGML_ASSERT(ncols1 == 1 || ncols1 == 4 || ncols1 == 8);
     const auto kernel = ncols1 == 1       ? flash_attn_mask_to_sparse_indices<1, false> :
+                        ncols1 == 4       ? (n_queries % 4 != 0 ? flash_attn_mask_to_sparse_indices<4, true> :
+                                                                  flash_attn_mask_to_sparse_indices<4, false>) :
                         n_queries % 8 != 0 ? flash_attn_mask_to_sparse_indices<8, true>  :
                                              flash_attn_mask_to_sparse_indices<8, false>;
     ggml_cuda_kernel_launch(kernel, launch_params,
@@ -127,7 +129,6 @@ void ggml_cuda_flash_attn_ext_compact_mask(
 #endif // !defined(GGML_USE_MUSA)
 }
 
-#ifdef GGML_USE_HIP
 bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV) {
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
@@ -137,13 +138,16 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
     const int64_t n_kv = K->ne[1];
 
     float max_bias = 0.0f;
-    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
+    float logit_softcap = 0.0f;
+    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
 
     if (!mask || mask->ne[0] != n_kv || mask->ne[1] < Q->ne[1] ||
-        mask->ne[2] != 1 || dst->src[5] || n_kv_max <= 0 || max_bias != 0.0f) {
+        mask->ne[2] != 1 || dst->src[5] || n_kv_max <= 0 || max_bias != 0.0f || logit_softcap != 0.0f) {
         return false;
     }
 
+#ifdef GGML_USE_HIP
     if (GGML_CUDA_CC_IS_GCN(cc)) {
         // Sparse compaction is not beneficial when the selected positions exceed 25% of the KV cache.
         if (n_kv_max > n_kv/4) {
@@ -187,10 +191,31 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
             return n_kv >= 32768 && gqa_ratio >= 32;
         }
     }
+#elif !defined(GGML_USE_MUSA)
+    const int arch = ggml_cuda_highest_compiled_arch(cc);
+    if (GGML_CUDA_CC_IS_NVIDIA(cc) && arch >= 500 && arch < GGML_CUDA_CC_VOLTA) {
+        // Pre-Volta NVIDIA (Maxwell/Pascal): skip masked-out -inf KV cells via compact_mask + to_fp16_rows.
+        if (DKQ <= 64 || n_kv < 4096 || n_kv_max > n_kv/4 || n_kv % FATTN_KQ_STRIDE != 0) {
+            return false;
+        }
+        const int gqa_ratio = Q->ne[2] / K->ne[2];
+        if (gqa_ratio < 2) {
+            return false;
+        }
+        const int ncols2 = (DKQ == 576) ? (gqa_ratio % 16 == 0 ? 16 : (gqa_ratio % 4 == 0 ? 4 : 0)) :
+                           (DKQ == 320) ? (gqa_ratio % 16 == 0 ? 16 : 0) :
+                           (DKQ == 192) ? (gqa_ratio % 16 == 0 ? 16 : (gqa_ratio % 8 == 0 ? 8 : 0)) :
+                           (gqa_ratio % 8 == 0 ? 8 : (gqa_ratio % 4 == 0 ? 4 : (gqa_ratio % 2 == 0 ? 2 : 0)));
+        if (ncols2 < 2) {
+            return false;
+        }
+        return ggml_cuda_fattn_tile_get_config_nvidia_fp32(DKQ, DV, ncols2) != 0 &&
+               ggml_cuda_fattn_tile_get_config_nvidia_fp16(DKQ, DV, ncols2) != 0;
+    }
+#endif // GGML_USE_HIP
 
     return false;
 }
-#endif // GGML_USE_HIP
 
 bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2) {
 #ifdef GGML_USE_MUSA
@@ -871,7 +896,17 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // If there are no tensor cores available, use the generic tile kernel:
     if (can_use_vector_kernel) {
-        if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
+        const bool quantized = ggml_is_quantized(K->type) || ggml_is_quantized(V->type);
+        const bool can_dequant_rows =
+            (!ggml_is_quantized(K->type) || ggml_get_to_fp16_rows_cuda(K->type)) &&
+            (!ggml_is_quantized(V->type) || ggml_get_to_fp16_rows_cuda(V->type));
+        const bool sparse_tile = gqa_opt_applies && tile_kernel == BEST_FATTN_KERNEL_TILE &&
+            can_dequant_rows &&
+            ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, K->ne[0], V->ne[0]);
+        if (sparse_tile) {
+            return BEST_FATTN_KERNEL_TILE;
+        }
+        if (!quantized) {
             if (Q->ne[1] == 1) {
                 if (!gqa_opt_applies) {
                     return BEST_FATTN_KERNEL_VEC;
