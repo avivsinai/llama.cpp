@@ -30,6 +30,7 @@
 #include "ggml-cuda/fp8.cuh"
 #include "ggml-cuda/fusion.cuh"
 #include "ggml-cuda/q8-1-cache.cuh"
+#include "ggml-cuda/planar-q6k.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
@@ -1051,6 +1052,214 @@ void ggml_cuda_free_q8_1_cache(const ggml_backend_cuda_context * ctx, int device
     }
 }
 
+namespace {
+struct ggml_cuda_planar_q6k_entry {
+    ggml_backend_buffer_t buffer = nullptr;
+    uintptr_t base = 0;
+    uintptr_t end  = 0;
+    int nb         = 0;
+    int nrows      = 0;
+    int device     = -1;
+};
+
+std::mutex g_planar_q6k_mutex;
+std::vector<ggml_cuda_planar_q6k_entry> g_planar_q6k_entries;
+std::atomic<int> g_planar_q6k_count{0};
+
+__global__ void sm52_repack_q6_k_per_row_kernel(uint8_t * __restrict__ data, int nb, int nrows) {
+    const int row = blockIdx.x;
+    if (row >= nrows) {
+        return;
+    }
+    const size_t row_bytes = (size_t) nb * sizeof(block_q6_K);
+    uint8_t * r = data + (size_t) row * row_bytes;
+    extern __shared__ uint8_t smem[];
+    for (int i = threadIdx.x; i < (int) row_bytes; i += blockDim.x) {
+        smem[i] = r[i];
+    }
+    __syncthreads();
+    uint8_t * dst_ql = r;
+    uint8_t * dst_qh = dst_ql + nb * 128;
+    int8_t  * dst_sc = (int8_t *) (dst_qh + nb * 64);
+    half    * dst_d  = (half *) (dst_sc + nb * 16);
+    for (int b = 0; b < nb; ++b) {
+        const block_q6_K * src = (const block_q6_K *) (smem + b * sizeof(block_q6_K));
+        for (int i = threadIdx.x; i < 128; i += blockDim.x) {
+            dst_ql[b * 128 + i] = src->ql[i];
+        }
+        for (int i = threadIdx.x; i < 64; i += blockDim.x) {
+            dst_qh[b * 64 + i] = src->qh[i];
+        }
+        for (int i = threadIdx.x; i < 16; i += blockDim.x) {
+            dst_sc[b * 16 + i] = src->scales[i];
+        }
+        if (threadIdx.x == 0) {
+            dst_d[b] = src->d;
+        }
+    }
+}
+
+__global__ void sm52_unrepack_q6_k_per_row_kernel(uint8_t * __restrict__ data, int nb, int nrows) {
+    const int row = blockIdx.x;
+    if (row >= nrows) {
+        return;
+    }
+    const size_t row_bytes = (size_t) nb * sizeof(block_q6_K);
+    uint8_t * r = data + (size_t) row * row_bytes;
+    extern __shared__ uint8_t smem[];
+    for (int i = threadIdx.x; i < (int) row_bytes; i += blockDim.x) {
+        smem[i] = r[i];
+    }
+    __syncthreads();
+    const uint8_t * src_ql = smem;
+    const uint8_t * src_qh = src_ql + nb * 128;
+    const int8_t  * src_sc = (const int8_t *) (src_qh + nb * 64);
+    const half    * src_d  = (const half *) (src_sc + nb * 16);
+    for (int b = 0; b < nb; ++b) {
+        block_q6_K * dst = (block_q6_K *) (r + b * sizeof(block_q6_K));
+        for (int i = threadIdx.x; i < 128; i += blockDim.x) {
+            dst->ql[i] = src_ql[b * 128 + i];
+        }
+        for (int i = threadIdx.x; i < 64; i += blockDim.x) {
+            dst->qh[i] = src_qh[b * 64 + i];
+        }
+        for (int i = threadIdx.x; i < 16; i += blockDim.x) {
+            dst->scales[i] = src_sc[b * 16 + i];
+        }
+        if (threadIdx.x == 0) {
+            dst->d = src_d[b];
+        }
+    }
+}
+} // namespace
+
+bool ggml_cuda_planar_q6k_enabled() {
+    static const bool enabled = []() {
+        const char * v = std::getenv("GGML_CUDA_SM52_PLANAR_Q6K");
+        if (!v || v[0] == '\0') {
+            return true;
+        }
+        return std::atoi(v) != 0;
+    }();
+    return enabled;
+}
+
+bool ggml_cuda_planar_q6k_lookup(const void * ptr, int * out_nb) {
+    if (g_planar_q6k_count.load(std::memory_order_relaxed) == 0 || ptr == nullptr) {
+        return false;
+    }
+    const uintptr_t addr = (uintptr_t) ptr;
+    std::lock_guard<std::mutex> lock(g_planar_q6k_mutex);
+    for (const auto & e : g_planar_q6k_entries) {
+        if (addr >= e.base && addr < e.end) {
+            if (out_nb) {
+                *out_nb = e.nb;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ggml_cuda_planar_q6k_maybe_repack(const ggml_tensor * src0, int device, cudaStream_t stream) {
+    if (!ggml_cuda_planar_q6k_enabled() || src0 == nullptr || src0->type != GGML_TYPE_Q6_K) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[device].cc;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc >= GGML_CUDA_CC_VOLTA) {
+        return false;
+    }
+    const ggml_tensor * root = src0->view_src ? src0->view_src : src0;
+    if (root->type != GGML_TYPE_Q6_K || root->buffer == nullptr ||
+        ggml_backend_buffer_get_usage(root->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+        return false;
+    }
+    if (root->ne[2] != 1 || root->ne[3] != 1 || src0->ne[2] != 1 || src0->ne[3] != 1) {
+        return false;
+    }
+    if (root->ne[0] <= 0 || (root->ne[0] % 1024) != 0 || root->ne[1] < 1024) {
+        return false;
+    }
+    const int nb = (int) (root->ne[0] / QK_K);
+    const size_t row_bytes = (size_t) nb * sizeof(block_q6_K);
+    if (row_bytes > 32768 || !ggml_is_contiguous(root)) {
+        return false;
+    }
+    if (src0->ne[0] != root->ne[0] || src0->nb[1] != root->nb[1] || src0->nb[1] != row_bytes) {
+        return false;
+    }
+    const uintptr_t root_addr = (uintptr_t) root->data;
+    const uintptr_t src0_addr = (uintptr_t) src0->data;
+    if ((root_addr % 16) != 0 || src0_addr < root_addr || ((src0_addr - root_addr) % row_bytes) != 0) {
+        return false;
+    }
+    const size_t root_nbytes = ggml_nbytes(root);
+    if (src0_addr + ggml_nbytes(src0) > root_addr + root_nbytes) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(g_planar_q6k_mutex);
+    for (const auto & e : g_planar_q6k_entries) {
+        if (src0_addr >= e.base && src0_addr < e.end) {
+            return e.nb == nb;
+        }
+    }
+
+    sm52_repack_q6_k_per_row_kernel<<<(unsigned) root->ne[1], 128, row_bytes, stream>>>(
+        (uint8_t *) root->data, nb, (int) root->ne[1]);
+    CUDA_CHECK(cudaGetLastError());
+
+    ggml_cuda_planar_q6k_entry e;
+    e.buffer = root->buffer;
+    e.base   = root_addr;
+    e.end    = root_addr + root_nbytes;
+    e.nb     = nb;
+    e.nrows  = (int) root->ne[1];
+    e.device = device;
+    g_planar_q6k_entries.push_back(e);
+    g_planar_q6k_count.store((int) g_planar_q6k_entries.size(), std::memory_order_relaxed);
+    return true;
+}
+
+void ggml_cuda_planar_q6k_invalidate_buffer(ggml_backend_buffer_t buffer) {
+    if (g_planar_q6k_count.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_planar_q6k_mutex);
+    auto it = g_planar_q6k_entries.begin();
+    while (it != g_planar_q6k_entries.end()) {
+        if (it->buffer == buffer) {
+            it = g_planar_q6k_entries.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    g_planar_q6k_count.store((int) g_planar_q6k_entries.size(), std::memory_order_relaxed);
+}
+
+void ggml_cuda_planar_q6k_unrepack_for_read(ggml_backend_buffer_t buffer, const void * ptr, size_t size, int device, cudaStream_t stream) {
+    if (g_planar_q6k_count.load(std::memory_order_relaxed) == 0 || ptr == nullptr || size == 0) {
+        return;
+    }
+    const uintptr_t lo = (uintptr_t) ptr;
+    const uintptr_t hi = lo + size;
+    std::lock_guard<std::mutex> lock(g_planar_q6k_mutex);
+    auto it = g_planar_q6k_entries.begin();
+    while (it != g_planar_q6k_entries.end()) {
+        if (it->buffer == buffer && lo < it->end && hi > it->base) {
+            ggml_cuda_set_device(device);
+            const size_t row_bytes = (size_t) it->nb * sizeof(block_q6_K);
+            sm52_unrepack_q6_k_per_row_kernel<<<(unsigned) it->nrows, 128, row_bytes, stream>>>(
+                (uint8_t *) it->base, it->nb, it->nrows);
+            CUDA_CHECK(cudaGetLastError());
+            it = g_planar_q6k_entries.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    g_planar_q6k_count.store((int) g_planar_q6k_entries.size(), std::memory_order_relaxed);
+}
+
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
@@ -1098,6 +1307,7 @@ struct ggml_backend_cuda_buffer_context {
 };
 
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+    ggml_cuda_planar_q6k_invalidate_buffer(buffer);
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
     delete ctx;
 }
@@ -1142,6 +1352,7 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
 }
 
 static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    ggml_cuda_planar_q6k_invalidate_buffer(buffer);
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1153,12 +1364,14 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    ggml_cuda_planar_q6k_unrepack_for_read(buffer, (const char *) tensor->data + offset, size, ctx->device, cudaStreamPerThread);
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
 static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+    ggml_cuda_planar_q6k_invalidate_buffer(buffer);
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1172,12 +1385,14 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    ggml_cuda_planar_q6k_unrepack_for_read(buffer, (const char *) tensor->data + offset, n_copies * stride_tensor, ctx->device, cudaStreamPerThread);
     CUDA_CHECK(cudaMemcpy2DAsync(
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
 static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, struct ggml_tensor * const * tensors, const void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
+    ggml_cuda_planar_q6k_invalidate_buffer(buffer);
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1206,6 +1421,9 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    for (size_t i = 0; i < n_tensors; i++) {
+        ggml_cuda_planar_q6k_unrepack_for_read(buffer, (const char *) tensors[i]->data + offsets[i], sizes[i], ctx->device, cudaStreamPerThread);
+    }
 
     if (!ggml_cuda_pinned_memory_disabled() &&
             ggml_cuda_get_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
@@ -1231,6 +1449,8 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
     if (ggml_backend_buffer_is_cuda(src->buffer)) {
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
+        ggml_cuda_planar_q6k_unrepack_for_read(src->buffer, src->data, ggml_nbytes(src), src_ctx->device, cudaStreamPerThread);
+        ggml_cuda_planar_q6k_invalidate_buffer(dst->buffer);
         // compare the backing physical devices: distinct virtual devices may share one physical GPU,
         // in which case a same-device copy (not a peer copy) is required
         const int src_physical = ggml_cuda_get_physical_device(src_ctx->device);
@@ -2304,7 +2524,8 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVF (F8_E4M3), MMVQ and MMQ
-    const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
+    const bool is_planar_q6k = src0->type == GGML_TYPE_Q6_K && ggml_cuda_planar_q6k_lookup(src0->data);
+    const bool use_mmq_few = !is_planar_q6k && ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
 
     if (!use_mmq_few && ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11, /*mul_mat_id =*/ false)) {
         // The custom vector kernel can be used over batched cuBLAS GEMM.
@@ -2339,7 +2560,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
         return scale_fold;
     }
-    if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
+    if (!is_planar_q6k && ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
         return scale_fold;
     }

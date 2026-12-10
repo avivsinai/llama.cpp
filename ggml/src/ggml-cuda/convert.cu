@@ -1,5 +1,6 @@
 #include "convert.cuh"
 #include "dequantize.cuh"
+#include "planar-q6k.cuh"
 
 #include <cstdint>
 
@@ -188,6 +189,29 @@ static __global__ void dequantize_block_q6_K(const void * __restrict__ vx, dst_t
 }
 
 template<typename dst_t>
+static __global__ void dequantize_block_q6_K_planar(const void * __restrict__ vx, dst_t * __restrict__ yy, const int nb_row) {
+    const int64_t ib  = blockIdx.x;
+    const int64_t row = ib / nb_row;
+    const int64_t b   = ib % nb_row;
+    const uint8_t * r = ((const uint8_t *) vx) + row * ((size_t) nb_row * sizeof(block_q6_K));
+    const int tid = threadIdx.x;
+    const int64_t ip = tid / 32;
+    const int64_t il = tid - 32 * ip;
+    const int64_t is = 8 * ip + il / 16;
+
+    dst_t * y = yy + ib * QK_K + 128 * ip + il;
+    const float     d  = __half2float(((const half *) (r + nb_row * 208))[b]);
+    const uint8_t * ql = r + b * 128 + 64 * ip + il;
+    const uint8_t   qh = (r + nb_row * 128 + b * 64)[32 * ip + il];
+    const int8_t  * sc = ((const int8_t *) (r + nb_row * 192)) + b * 16 + is;
+
+    y[ 0] = ggml_cuda_cast<dst_t>(d * sc[0] * ((int8_t)((ql[ 0] & 0xF) | (((qh >> 0) & 3) << 4)) - 32));
+    y[32] = ggml_cuda_cast<dst_t>(d * sc[2] * ((int8_t)((ql[32] & 0xF) | (((qh >> 2) & 3) << 4)) - 32));
+    y[64] = ggml_cuda_cast<dst_t>(d * sc[4] * ((int8_t)((ql[ 0]  >> 4) | (((qh >> 4) & 3) << 4)) - 32));
+    y[96] = ggml_cuda_cast<dst_t>(d * sc[6] * ((int8_t)((ql[32]  >> 4) | (((qh >> 6) & 3) << 4)) - 32));
+}
+
+template<typename dst_t>
 static __global__ void dequantize_block_iq2_xxs(const void * __restrict__ vx, dst_t * __restrict__ yy) {
     const int64_t i = blockIdx.x;
 
@@ -351,6 +375,11 @@ static void dequantize_row_q5_K_cuda(const void * vx, dst_t * y, const int64_t k
 template<typename dst_t>
 static void dequantize_row_q6_K_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int nb = k / QK_K;
+    int nb_row = 0;
+    if (ggml_cuda_planar_q6k_lookup(vx, &nb_row) && nb_row > 0) {
+        dequantize_block_q6_K_planar<<<nb, 64, 0, stream>>>(vx, y, nb_row);
+        return;
+    }
     dequantize_block_q6_K<<<nb, 64, 0, stream>>>(vx, y);
 }
 
