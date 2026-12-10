@@ -380,15 +380,22 @@ struct server_slot {
             return false;
         }
 
+        if (spec) {
+            common_speculative_get_state(spec, id, cur->data.spec);
+        }
+
         SLT_TRC(*this, "prompt cache save took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
 
         return true;
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id);
+        std::vector<uint8_t> spec_data;
+        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, &spec_data);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
+        } else if (spec && !spec_data.empty()) {
+            common_speculative_set_state(spec, id, spec_data);
         }
 
         return res;
@@ -441,6 +448,7 @@ struct server_slot {
     void reset() {
         SLT_DBG(*this, "%s", "\n");
 
+        sampled        = LLAMA_TOKEN_NULL;
         spec_is_replay = false;
 
         last_nl_pos    = 0;

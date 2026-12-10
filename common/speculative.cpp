@@ -2281,10 +2281,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
 
+        const llama_vocab * vocab_dft = llama_model_get_vocab(llama_get_model(ctx_dft));
+        const int32_t n_vocab_dft = vocab_dft ? llama_vocab_n_tokens(vocab_dft) : 0;
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
 
             if (!dp.drafting) {
+                continue;
+            }
+            if (dp.id_last < 0 || dp.id_last >= n_vocab_dft) {
+                SPC_WRN("skipping draft-mtp for seq %d: invalid id_last=%d (n_vocab=%d)\n",
+                        (int) seq_id, (int) dp.id_last, (int) n_vocab_dft);
+                dp.drafting = false;
                 continue;
             }
 

@@ -455,8 +455,24 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
     }
 
     if (ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_DP4A) {
-        // for MoE, mmq is faster even without native dp4a
-        // TODO: check if cards older than pascal might benefit from this as well
+        static const int sm52_mmq = []() {
+            const char * v = getenv("GGML_CUDA_SM52_MMQ");
+            if (!v || v[0] == '\0') return 0; // default: off on sm_52 (proven NaN-free + fastest with WPR/MB=4)
+            if (strcmp(v, "auto") == 0 || strcmp(v, "AUTO") == 0) return 3;
+            return atoi(v);
+        }();
+        if (sm52_mmq == 4 && cc >= 500) {
+            return n_experts > 0 || ne11 <= 64;
+        }
+        if (sm52_mmq == 3 && cc >= 500) {
+            return ne11 <= 64;
+        }
+        if (sm52_mmq == 2 && cc >= 500) {
+            return true;
+        }
+        if (sm52_mmq == 1 && cc >= 500 && n_experts > 0) {
+            return true;
+        }
         return cc >= GGML_CUDA_CC_PASCAL && n_experts > 0;
     }
 
