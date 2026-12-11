@@ -13,6 +13,7 @@
 #include "planar-q6k.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
+#include "q8-1-cache.cuh"
 #include "rope.cuh"
 #include "snake.cuh"
 #include "softcap.cuh"
@@ -23,6 +24,48 @@
 
 #include <cstring>
 #include <initializer_list>
+
+static __global__ void k_scale_view_silu_256_f32(
+        const float * src,
+        float * scale_dst,
+        float * __restrict__ silu_dst,
+        block_q8_1 * __restrict__ q8_1_dst,
+        const int ne0_full,
+        const float scale,
+        const float bias) {
+    const int tid = threadIdx.x; // 0..255
+    const int col = blockIdx.x;
+    const size_t full_off = (size_t) col * ne0_full;
+    const float y = src[full_off + tid] * scale + bias;
+    scale_dst[full_off + tid] = y;
+    const float s = ggml_cuda_op_silu_single(y);
+    silu_dst[(size_t) col * 256 + tid] = s;
+
+    for (int extra = 256 + tid; extra < ne0_full; extra += 256) {
+        scale_dst[full_off + extra] = src[full_off + extra] * scale + bias;
+    }
+
+    if (q8_1_dst != nullptr) {
+        const int warp = tid >> 5; // 0..7
+        const int lane = tid & 31; // 0..31
+        block_q8_1 * q8_row = q8_1_dst + (size_t) col * (MATRIX_ROW_PADDING / QK8_1);
+        float amax = warp_reduce_max<32>(fabsf(s));
+        const float d = amax / 127.0f;
+        const int8_t q = amax == 0.0f ? 0 : (int8_t) roundf(s / d);
+        const int qsum = warp_reduce_sum_impl<int, 32>((int) q);
+        q8_row[warp].qs[lane] = q;
+        if (lane == 0) {
+            q8_row[warp].ds = make_half2(d, d * qsum);
+        }
+        // Zero-pad blocks 8..(MATRIX_ROW_PADDING/QK8_1 - 1) to match quantize_row_q8_1_cuda padding.
+        for (int pb = 8 + warp; pb < (MATRIX_ROW_PADDING / QK8_1); pb += 8) {
+            q8_row[pb].qs[lane] = 0;
+            if (lane == 0) {
+                q8_row[pb].ds = make_half2(0.0f, 0.0f);
+            }
+        }
+    }
+}
 
 static __global__ void k_shexp_gate_sigmoid_mul_add_f32(
         const float * __restrict__ w_gate,
@@ -3267,6 +3310,83 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 2;
     }
 
+    // Fused hc_pre SCALE([260, N]) -> VIEW([256, N], off=0) -> UNARY(SILU, [256, N]) + Q8_1 cache emission
+    if (node->op == GGML_OP_SCALE && node->type == GGML_TYPE_F32 &&
+        node->ne[0] >= 256 && node->ne[2] == 1 && node->ne[3] == 1 &&
+        i + 3 <= cgraph->n_nodes) {
+        static const bool sm52_scale_silu = []() {
+            const char * v = std::getenv("GGML_CUDA_SM52_SCALE_SILU");
+            return (!v || v[0] == '\0') ? true : (std::atoi(v) != 0);
+        }();
+        const ggml_tensor * view_n = cgraph->nodes[i + 1];
+        ggml_tensor *       silu_n = cgraph->nodes[i + 2];
+        const ggml_tensor * sc_src = node->src[0];
+        if (sm52_scale_silu && sc_src &&
+            view_n->op == GGML_OP_VIEW && view_n->src[0] == node &&
+            silu_n->op == GGML_OP_UNARY && ggml_get_unary_op(silu_n) == GGML_UNARY_OP_SILU &&
+            silu_n->src[0] == view_n &&
+            (silu_n->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+            sc_src->type == GGML_TYPE_F32 && view_n->type == GGML_TYPE_F32 && silu_n->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous(sc_src) && ggml_is_contiguous(node) && ggml_is_contiguous(silu_n) &&
+            ggml_are_same_shape(sc_src, node) &&
+            view_n->data == node->data &&
+            view_n->ne[0] == 256 && view_n->ne[1] == node->ne[1] && view_n->ne[2] == 1 && view_n->ne[3] == 1 &&
+            view_n->nb[0] == sizeof(float) && view_n->nb[1] == node->nb[1] &&
+            silu_n->ne[0] == 256 && silu_n->ne[1] == node->ne[1] && silu_n->ne[2] == 1 && silu_n->ne[3] == 1 &&
+            node->ne[1] > 0) {
+            const uintptr_t s0 = (uintptr_t) sc_src->data;
+            const uintptr_t s1 = s0 + ggml_nbytes(sc_src);
+            const uintptr_t d0 = (uintptr_t) node->data;
+            const uintptr_t d1 = d0 + ggml_nbytes(node);
+            const uintptr_t u0 = (uintptr_t) silu_n->data;
+            const uintptr_t u1 = u0 + ggml_nbytes(silu_n);
+            const bool sc_ok = (d0 == s0 || d1 <= s0 || s1 <= d0);
+            const bool si_ok = (u1 <= s0 || s1 <= u0) && (u1 <= d0 || d1 <= u0);
+            if (sc_ok && si_ok) {
+                float scale_v = 1.0f;
+                float bias_v  = 0.0f;
+                memcpy(&scale_v, (const float *) node->op_params + 0, sizeof(float));
+                memcpy(&bias_v,  (const float *) node->op_params + 1, sizeof(float));
+
+                ggml_cuda_q8_1_cache * q8_cache = nullptr;
+                block_q8_1 * q8_1_dst = nullptr;
+                const int64_t ne0_padded = GGML_PAD(256, MATRIX_ROW_PADDING);
+                if (cuda_ctx->curr_stream_no == 0 &&
+                    ggml_cuda_q8_1_cache::enabled() &&
+                    ggml_cuda_q8_1_cache::rms_fuse_enabled() &&
+                    ne0_padded == MATRIX_ROW_PADDING) {
+                    const size_t q8_bytes = (size_t) (silu_n->ne[1] * ne0_padded) * sizeof(block_q8_1) / QK8_1;
+                    if (q8_bytes <= ggml_cuda_q8_1_cache::MAX_CACHE_BYTES) {
+                        q8_cache = ggml_cuda_get_q8_1_cache(cuda_ctx);
+                        if (q8_cache != nullptr) {
+                            q8_1_dst = (block_q8_1 *) q8_cache->ensure(cuda_ctx->device, q8_bytes, cuda_ctx->stream());
+                        }
+                    }
+                }
+
+                k_scale_view_silu_256_f32<<<(unsigned) node->ne[1], 256, 0, cuda_ctx->stream()>>>(
+                    (const float *) sc_src->data,
+                    (float *) node->data,
+                    (float *) silu_n->data,
+                    q8_1_dst,
+                    (int) node->ne[0],
+                    scale_v,
+                    bias_v);
+
+                if (q8_cache != nullptr && q8_1_dst != nullptr) {
+                    const size_t ts_out = ggml_type_size(silu_n->type);
+                    q8_cache->record(silu_n,
+                        silu_n->nb[1] / ts_out,
+                        silu_n->nb[2] / ts_out,
+                        silu_n->nb[3] / ts_out,
+                        ne0_padded);
+                    q8_cache->rms_fills++;
+                }
+                return 2;
+            }
+        }
+    }
+
     // Fused shared-expert gate dot + epilogue: moe_out + ffn_shexp * sigmoid(dot(ffn_gate_inp_shexp, cur))
     // ({MUL_MAT(ne0=1), UNARY(SIGMOID), MUL, ADD})
     if (node->op == GGML_OP_MUL_MAT && node->type == GGML_TYPE_F32 &&
@@ -3548,6 +3668,17 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (i + 2 < cgraph->n_nodes &&
+            cgraph->nodes[i]->op == GGML_OP_SCALE && cgraph->nodes[i]->type == GGML_TYPE_F32 &&
+            cgraph->nodes[i]->ne[0] >= 256 && cgraph->nodes[i]->ne[2] == 1 && cgraph->nodes[i]->ne[3] == 1 &&
+            cgraph->nodes[i + 1]->op == GGML_OP_VIEW && cgraph->nodes[i + 1]->src[0] == cgraph->nodes[i] &&
+            cgraph->nodes[i + 1]->ne[0] == 256 &&
+            cgraph->nodes[i + 2]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i + 2]) == GGML_UNARY_OP_SILU &&
+            cgraph->nodes[i + 2]->src[0] == cgraph->nodes[i + 1]) {
+            add_alloc_deps(i, i + 2);
+            i += 2;
+            continue;
+        }
         if (i + 3 < cgraph->n_nodes &&
             cgraph->nodes[i]->op == GGML_OP_MUL_MAT && cgraph->nodes[i]->type == GGML_TYPE_F32 &&
             cgraph->nodes[i]->ne[0] == 1 && cgraph->nodes[i]->ne[1] <= 8 && cgraph->nodes[i]->ne[2] == 1 && cgraph->nodes[i]->ne[3] == 1 &&
