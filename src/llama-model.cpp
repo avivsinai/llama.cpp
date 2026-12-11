@@ -1946,8 +1946,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         splits[i] = split_sum != 0.0f ? splits[i] / split_sum : float(i + 1) / n_devices();
     }
 
-    const int i_gpu_start = std::max(n_layer_all + 1 - n_gpu_layers, 0);
-    const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_layer_all + 1);
+    // PR #33058: split by physical weight-bearing layers and co-locate alias loop slots
+    const int n_phys_layers = n_layer_split();
+    const int i_gpu_start = std::max(n_phys_layers + 1 - n_gpu_layers, 0);
+    const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_phys_layers + 1);
     auto get_layer_buft_list = [&](int il) -> llama_model::impl::layer_dev {
         const bool is_swa = il < n_layer_all && hparams.is_swa(il);
         if (il < i_gpu_start || (il - i_gpu_start) >= act_gpu_layers) {
@@ -1967,11 +1969,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // assign the repeating layers to the devices according to the splits
     pimpl->dev_layer.resize(n_layer_all);
     for (int il = 0; il < n_layer_all; ++il) {
-        pimpl->dev_layer[il] = get_layer_buft_list(il);
+        pimpl->dev_layer[il] = get_layer_buft_list(layer_split_idx(il));
     }
 
     // assign the output layer
-    pimpl->dev_output = get_layer_buft_list(n_layer_all);
+    pimpl->dev_output = get_layer_buft_list(n_phys_layers);
 
     const auto TENSOR_NOT_REQUIRED = llama_model_loader::TENSOR_NOT_REQUIRED;
 
@@ -2187,8 +2189,132 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_tensors_hadamard();
+    load_tensors_mtp_draft_vocab();
 
     return true;
+}
+
+
+void llama_model_base::load_tensors_mtp_draft_vocab() {
+    const char * env = std::getenv("LLAMA_MTP_DRAFT_VOCAB");
+    if (!env || !env[0]) {
+        return;
+    }
+    const int64_t req = std::strtoll(env, nullptr, 10);
+    if (req <= 0 || hparams.n_layer_nextn == 0 || !output || !output->buffer) {
+        return;
+    }
+    const int64_t n_vocab = output->ne[1];
+    if (req >= n_vocab) {
+        return;
+    }
+    // Round down to a multiple of 64 for clean GPU row tiling
+    const int64_t n_keep = std::max<int64_t>(256, (req / 64) * 64);
+    if (n_keep >= n_vocab) {
+        return;
+    }
+
+    // Build calibrated subset:
+    // 1) All control/special tokens + non-PAD tail tokens (e.g. <|im_end|>, <think>, <tool_call>)
+    // 2) All Hebrew byte-BPE tokens (UTF-8 lead byte 0xD7 -> GPT-2 byte U+00D7 "\xc3\x97")
+    // 3) Fill remaining budget with lowest BPE merge-rank token IDs (0, 1, 2, ...)
+    std::vector<uint8_t> selected((size_t) n_vocab, 0);
+    int64_t count = 0;
+    auto add_id = [&](llama_token id) {
+        if (id >= 0 && id < n_vocab && !selected[id] && count < n_keep) {
+            selected[id] = 1;
+            count++;
+        }
+    };
+
+    const int64_t tail_start = std::max<int64_t>(0, n_vocab - 320);
+    for (llama_token id = 0; id < (llama_token) n_vocab; ++id) {
+        const char * txt = vocab.token_get_text(id);
+        const bool is_pad = txt && std::strncmp(txt, "[PAD", 4) == 0;
+        if (vocab.is_control(id) || (id >= tail_start && !is_pad)) {
+            add_id(id);
+        }
+    }
+    int64_t n_hebrew = 0;
+    for (llama_token id = 0; id < (llama_token) n_vocab; ++id) {
+        const char * txt = vocab.token_get_text(id);
+        if (txt && std::strstr(txt, "\xc3\x97") != nullptr) {
+            if (!selected[id] && count < n_keep) {
+                add_id(id);
+                n_hebrew++;
+            }
+        }
+    }
+    for (llama_token id = 0; id < (llama_token) n_vocab && count < n_keep; ++id) {
+        add_id(id);
+    }
+
+    output_mtp_ids.clear();
+    output_mtp_ids.reserve((size_t) count);
+    for (llama_token id = 0; id < (llama_token) n_vocab; ++id) {
+        if (selected[id]) {
+            output_mtp_ids.push_back(id);
+        }
+    }
+
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(output->buffer);
+    if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            buft = ggml_backend_dev_buffer_type(dev);
+        }
+    }
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx { ggml_init(params) };
+    if (!ctx) {
+        output_mtp_ids.clear();
+        return;
+    }
+
+    ggml_tensor * mtp_out = ggml_new_tensor_2d(ctx.get(), output->type, output->ne[0], (int64_t) output_mtp_ids.size());
+    ggml_set_name(mtp_out, "output_mtp.weight");
+
+    ggml_backend_buffer_ptr buffer { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+    if (!buffer) {
+        LLAMA_LOG_WARN("%s: unable to allocate %.2f MiB on %s for output_mtp.weight; falling back to full lm_head\n",
+                __func__, (double) ggml_nbytes(mtp_out) / (1024.0 * 1024.0), ggml_backend_buft_name(buft));
+        output_mtp_ids.clear();
+        return;
+    }
+    ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    // Copy contiguous runs of rows from output -> output_mtp via host staging
+    const size_t row_bytes = ggml_row_size(output->type, output->ne[0]);
+    const size_t chunk_rows = 4096;
+    std::vector<uint8_t> stage(chunk_rows * row_bytes);
+
+    size_t dst_row = 0;
+    while (dst_row < output_mtp_ids.size()) {
+        const llama_token src_start = output_mtp_ids[dst_row];
+        size_t run = 1;
+        while (dst_row + run < output_mtp_ids.size() &&
+               run < chunk_rows &&
+               output_mtp_ids[dst_row + run] == src_start + (llama_token) run) {
+            run++;
+        }
+        const size_t nbytes = run * row_bytes;
+        ggml_backend_tensor_get(output, stage.data(), (size_t) src_start * row_bytes, nbytes);
+        ggml_backend_tensor_set(mtp_out, stage.data(), dst_row * row_bytes, nbytes);
+        dst_row += run;
+    }
+
+    std::vector<ggml_backend_buffer_ptr> buffers;
+    buffers.emplace_back(std::move(buffer));
+    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
+    output_mtp = mtp_out;
+
+    LLAMA_LOG_INFO("%s: built compact MTP draft lm_head (%lld / %lld rows, %lld Hebrew, %.2f MiB on %s)\n",
+            __func__, (long long) output_mtp_ids.size(), (long long) n_vocab, (long long) n_hebrew,
+            (double) ggml_nbytes(mtp_out) / (1024.0 * 1024.0), ggml_backend_buft_name(buft));
 }
 
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)
@@ -3757,6 +3883,14 @@ int32_t llama_model_n_layer(const llama_model * model) {
 
 int32_t llama_model_n_layer_nextn(const llama_model * model) {
     return model->hparams.n_layer_nextn;
+}
+
+int32_t llama_model_mtp_draft_vocab_size(const llama_model * model) {
+    return model ? (int32_t) model->output_mtp_ids.size() : 0;
+}
+
+const llama_token * llama_model_mtp_draft_vocab_ids(const llama_model * model) {
+    return (model && !model->output_mtp_ids.empty()) ? model->output_mtp_ids.data() : nullptr;
 }
 
 int32_t llama_model_n_layer_swa(const llama_model * model) {

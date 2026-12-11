@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "fusion.cuh"
 #include "graph.cuh"
 #include "binbcast.cuh"
@@ -9,6 +10,7 @@
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
+#include "planar-q6k.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
 #include "rope.cuh"
@@ -161,9 +163,15 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     bool use_mul_mat_vec_q = ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) && !bad_padding_clear &&
                              (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && dst->type == GGML_TYPE_F32;
 
-    // fusion is not universally faster on Pascal
+    // fusion is not universally faster on Pascal; allow sm_52 A/B via env (1=all, 2=MUL_MAT_ID only)
     if (cc < GGML_CUDA_CC_VOLTA) {
-        return false;
+        static const int sm52_fuse = []() {
+            const char * v = std::getenv("GGML_CUDA_SM52_FUSE_MMVQ");
+            return (v && *v) ? std::atoi(v) : 0;
+        }();
+        if (sm52_fuse == 0 || (sm52_fuse == 2 && tensor->op != GGML_OP_MUL_MAT_ID)) {
+            return false;
+        }
     }
     //we only support fusion for ncols_dst = 1
     if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
@@ -285,7 +293,16 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     }
 
     // The batch size checks are done here, not in ggml_cuda_mul_mat_q_fusion_matches.
-    const ggml_tensor * x_up = up->src[0];
+    const ggml_tensor * x_up   = up->src[0];
+    const ggml_tensor * x_gate = gate->src[0];
+    if ((x_up->type == GGML_TYPE_Q6_K && ggml_cuda_planar_q6k_lookup(x_up->data)) ||
+        (x_gate->type == GGML_TYPE_Q6_K && ggml_cuda_planar_q6k_lookup(x_gate->data))) {
+        return false;
+    }
+    if (x_up->type == GGML_TYPE_Q8_0 &&
+        ggml_cuda_planar_q8_0_lookup(x_up->data) != ggml_cuda_planar_q8_0_lookup(x_gate->data)) {
+        return false;
+    }
     const ggml_tensor * y    = up->src[1];
     const int           cc   = ggml_cuda_info().devices[device].cc;
 

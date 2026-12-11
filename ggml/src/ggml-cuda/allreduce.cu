@@ -168,7 +168,11 @@ static __global__ void ggml_cuda_ar_kernel(
 #elif __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
             __nanosleep(100);
 #else
-            NO_DEVICE_CODE;
+            // Maxwell/Pascal (sm_52/sm_61): ~100ns clock64() backoff to avoid hammering PCIe
+            const unsigned long long t0 = clock64();
+            while (clock64() - t0 < 120ULL) {
+                asm volatile("" ::: "memory");
+            }
 #endif // GGML_USE_HIP
         }
     }
@@ -201,6 +205,118 @@ static __global__ void ggml_cuda_ar_kernel(
     }
 }
 
+
+// 3-GPU chunked kernel AllReduce (supports sm_52+ via clock64() backoff).
+// Sums in strict rank order (v0 + v1) + v2 on every GPU for bit-identical outputs.
+template <typename T_dst, typename T_wire>
+static __global__ void ggml_cuda_ar_kernel_3(
+        const T_dst  *              sendbuf,
+        T_dst        *              recvbuf,
+        T_wire       * __restrict__ host0,
+        T_wire       * __restrict__ host1,
+        T_wire       * __restrict__ host2,
+        int                         my_rank,
+        int                         count,
+        int *                       arr0,
+        int *                       arr1,
+        int *                       arr2,
+        int                         token) {
+
+    constexpr int ELEMS_PER_VEC = ggml_cuda_get_max_cpy_bytes() / sizeof(T_wire);
+    constexpr int ARRIVAL_INTS  = (int)(GGML_CUDA_AR_ARRIVAL_STRIDE / sizeof(int));
+
+    const int tid       = threadIdx.x;
+    const int nt        = blockDim.x;
+    const int bid       = blockIdx.x;
+    const int gtid      = bid * nt + tid;
+    const int gnt       = gridDim.x * nt;
+    const int count_vec = count / ELEMS_PER_VEC;
+    const int tail      = count_vec * ELEMS_PER_VEC;
+
+    T_wire * __restrict__ host_mine = (my_rank == 0) ? host0 : (my_rank == 1 ? host1 : host2);
+
+    // Phase 1: cast sendbuf -> host_mine
+    {
+        for (int i = gtid; i < count_vec; i += gnt) {
+            const int off = i * ELEMS_PER_VEC;
+            T_wire wire[ELEMS_PER_VEC];
+            #pragma unroll
+            for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+                wire[k] = ggml_cuda_cast<T_wire>(sendbuf[off + k]);
+            }
+            ggml_cuda_memcpy_1<sizeof(wire)>(&host_mine[off], wire);
+        }
+        if (bid == 0 && tid < count - tail) {
+            host_mine[tail + tid] = ggml_cuda_cast<T_wire>(sendbuf[tail + tid]);
+        }
+    }
+
+    __threadfence_system();
+    __syncthreads();
+
+    // Phase 2: signal own slot and spin until BOTH peers arrive
+    if (tid == 0) {
+        int       * my_slot = ((my_rank == 0) ? arr0 : (my_rank == 1 ? arr1 : arr2)) + bid * ARRIVAL_INTS;
+        const int * p1_slot = ((my_rank == 0) ? arr1 : (my_rank == 1 ? arr2 : arr0)) + bid * ARRIVAL_INTS;
+        const int * p2_slot = ((my_rank == 0) ? arr2 : (my_rank == 1 ? arr0 : arr1)) + bid * ARRIVAL_INTS;
+
+        ggml_cuda_ar_signal_set(my_slot, token);
+        __threadfence_system();
+
+        while (ggml_cuda_ar_signal_get(p1_slot) != token || ggml_cuda_ar_signal_get(p2_slot) != token) {
+#ifdef GGML_USE_HIP
+            __builtin_amdgcn_s_sleep(4);
+#elif __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+            __nanosleep(100);
+#else
+            const unsigned long long t0 = clock64();
+            while (clock64() - t0 < 120ULL) {
+                asm volatile("" ::: "memory");
+            }
+#endif
+        }
+    }
+
+    __syncthreads();
+    __threadfence_system();
+
+    // Phase 3: read peers and sum in strict rank order (v0 + v1) + v2
+    const T_wire * __restrict__ peer_a = (my_rank == 0) ? host1 : (my_rank == 1 ? host0 : host0);
+    const T_wire * __restrict__ peer_b = (my_rank == 0) ? host2 : (my_rank == 1 ? host2 : host1);
+    {
+        for (int i = gtid; i < count_vec; i += gnt) {
+            const int off = i * ELEMS_PER_VEC;
+            T_wire wa[ELEMS_PER_VEC];
+            T_wire wb[ELEMS_PER_VEC];
+            ggml_cuda_memcpy_1<sizeof(wa)>(wa, &peer_a[off]);
+            ggml_cuda_memcpy_1<sizeof(wb)>(wb, &peer_b[off]);
+            #pragma unroll
+            for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+                const float wm = ggml_cuda_cast<float>(ggml_cuda_cast<T_wire>(sendbuf[off + k]));
+                const float fa = ggml_cuda_cast<float>(wa[k]);
+                const float fb = ggml_cuda_cast<float>(wb[k]);
+                float sum;
+                if (my_rank == 0) {
+                    sum = (wm + fa) + fb;
+                } else if (my_rank == 1) {
+                    sum = (fa + wm) + fb;
+                } else {
+                    sum = (fa + fb) + wm;
+                }
+                recvbuf[off + k] = ggml_cuda_cast<T_dst>(sum);
+            }
+        }
+        if (bid == 0 && tid < count - tail) {
+            const int idx = tail + tid;
+            const float wm = ggml_cuda_cast<float>(ggml_cuda_cast<T_wire>(sendbuf[idx]));
+            const float fa = ggml_cuda_cast<float>(peer_a[idx]);
+            const float fb = ggml_cuda_cast<float>(peer_b[idx]);
+            float sum = (my_rank == 0) ? ((wm + fa) + fb) : ((my_rank == 1) ? ((fa + wm) + fb) : ((fa + fb) + wm));
+            recvbuf[idx] = ggml_cuda_cast<T_dst>(sum);
+        }
+    }
+}
+
 // Combined load-convert-add kernel.  The peer's contribution arrives as T_src
 // (which may be a lower-precision type than T_dst when the BF16 round-trip is
 // active).  For bit-equivalence between the two GPUs, dst is first rounded
@@ -221,6 +337,220 @@ static __global__ void ggml_cuda_ar_add_kernel(
     }
 }
 
+// Canonical 3-GPU ternary reduction: rounds local operand through T_src ONCE,
+// then sums strictly in rank order (v0 + v1) + v2 in FP32 on every rank.
+template <typename T_dst, typename T_src>
+static __global__ void ggml_cuda_ar_add3_kernel(
+        T_dst       * __restrict__ dst,
+        const T_src * __restrict__ peer_a,
+        const T_src * __restrict__ peer_b,
+        int my_rank,
+        int count) {
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int nt  = gridDim.x * blockDim.x;
+    for (int i = tid; i < count; i += nt) {
+        const float wm = ggml_cuda_cast<float>(ggml_cuda_cast<T_src>(dst[i]));
+        const float fa = ggml_cuda_cast<float>(peer_a[i]);
+        const float fb = ggml_cuda_cast<float>(peer_b[i]);
+        float sum;
+        if (my_rank == 0) {
+            sum = (wm + fa) + fb;
+        } else if (my_rank == 1) {
+            sum = (fa + wm) + fb;
+        } else {
+            sum = (fa + fb) + wm;
+        }
+        dst[i] = ggml_cuda_cast<T_dst>(sum);
+    }
+}
+
+static __device__ __forceinline__ uint4 ggml_ar_ld_cv_u4(const uint4 * p) {
+    uint4 v;
+    asm volatile("ld.global.cv.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory");
+    return v;
+}
+
+static __device__ __forceinline__ void ggml_ar_st_wt_u4(uint4 * p, uint4 v) {
+    asm volatile("st.global.wt.v4.u32 [%0], {%1, %2, %3, %4};"
+                 :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+}
+
+// Fused Posted-Write P2P 3-GPU AllReduce (sm_52+):
+// Phase 1: posted PCIe writes directly into peer_a & peer_b VRAM (GPU0<->GPU1 stays inside PIX switch!).
+// Phase 2: volatile mapped-host arrival flag handshake (12 bytes total, 100% Maxwell-coherent).
+// Phase 3: cache-bypassing local VRAM reads + canonical FP32 (v0 + v1) + v2 reduction.
+template <typename T_dst, typename T_wire>
+static __global__ void ggml_cuda_ar_p2p_kernel_3(
+        const T_dst  *              sendbuf,
+        T_dst        *              recvbuf,
+        T_wire       * __restrict__ peer_a_dst,
+        T_wire       * __restrict__ peer_b_dst,
+        const T_wire * __restrict__ my_from_a,
+        const T_wire * __restrict__ my_from_b,
+        int                         my_rank,
+        int                         count,
+        int *                       arr0,
+        int *                       arr1,
+        int *                       arr2,
+        int                         token) {
+
+    constexpr int ELEMS_PER_VEC = 16 / sizeof(T_wire);
+    constexpr int ARRIVAL_INTS  = (int)(GGML_CUDA_AR_ARRIVAL_STRIDE / sizeof(int));
+
+    const int tid       = threadIdx.x;
+    const int nt        = blockDim.x;
+    const int bid       = blockIdx.x;
+    const int gtid      = bid * nt + tid;
+    const int gnt       = gridDim.x * nt;
+    const int count_vec = count / ELEMS_PER_VEC;
+    const int tail      = count_vec * ELEMS_PER_VEC;
+
+    uint4 * pa4 = reinterpret_cast<uint4 *>(peer_a_dst);
+    uint4 * pb4 = reinterpret_cast<uint4 *>(peer_b_dst);
+
+    for (int i = gtid; i < count_vec; i += gnt) {
+        const int off = i * ELEMS_PER_VEC;
+        T_wire wire[ELEMS_PER_VEC];
+        #pragma unroll
+        for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+            wire[k] = ggml_cuda_cast<T_wire>(sendbuf[off + k]);
+        }
+        const uint4 v = *reinterpret_cast<const uint4 *>(wire);
+        ggml_ar_st_wt_u4(&pa4[i], v);
+        ggml_ar_st_wt_u4(&pb4[i], v);
+    }
+    if (bid == 0 && tid < count - tail) {
+        const T_wire w = ggml_cuda_cast<T_wire>(sendbuf[tail + tid]);
+        peer_a_dst[tail + tid] = w;
+        peer_b_dst[tail + tid] = w;
+    }
+
+    __threadfence_system();
+    __syncthreads();
+
+    if (tid == 0) {
+        int       * my_slot = ((my_rank == 0) ? arr0 : (my_rank == 1 ? arr1 : arr2)) + bid * ARRIVAL_INTS;
+        const int * p1_slot = ((my_rank == 0) ? arr1 : (my_rank == 1 ? arr2 : arr0)) + bid * ARRIVAL_INTS;
+        const int * p2_slot = ((my_rank == 0) ? arr2 : (my_rank == 1 ? arr0 : arr1)) + bid * ARRIVAL_INTS;
+
+        ggml_cuda_ar_signal_set(my_slot, token);
+        __threadfence_system();
+
+        while (ggml_cuda_ar_signal_get(p1_slot) != token || ggml_cuda_ar_signal_get(p2_slot) != token) {
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+            __nanosleep(100);
+#else
+            const unsigned long long t0 = clock64();
+            while (clock64() - t0 < 80ULL) {
+                asm volatile("" ::: "memory");
+            }
+#endif
+        }
+    }
+
+    __syncthreads();
+    __threadfence_system();
+
+    const uint4 * ma4 = reinterpret_cast<const uint4 *>(my_from_a);
+    const uint4 * mb4 = reinterpret_cast<const uint4 *>(my_from_b);
+    for (int i = gtid; i < count_vec; i += gnt) {
+        const int off = i * ELEMS_PER_VEC;
+        const uint4 ua = ggml_ar_ld_cv_u4(&ma4[i]);
+        const uint4 ub = ggml_ar_ld_cv_u4(&mb4[i]);
+        const T_wire * wa = reinterpret_cast<const T_wire *>(&ua);
+        const T_wire * wb = reinterpret_cast<const T_wire *>(&ub);
+        #pragma unroll
+        for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+            const float wm = ggml_cuda_cast<float>(ggml_cuda_cast<T_wire>(sendbuf[off + k]));
+            const float fa = ggml_cuda_cast<float>(wa[k]);
+            const float fb = ggml_cuda_cast<float>(wb[k]);
+            float sum;
+            if (my_rank == 0) {
+                sum = (wm + fa) + fb;
+            } else if (my_rank == 1) {
+                sum = (fa + wm) + fb;
+            } else {
+                sum = (fa + fb) + wm;
+            }
+            recvbuf[off + k] = ggml_cuda_cast<T_dst>(sum);
+        }
+    }
+    if (bid == 0 && tid < count - tail) {
+        const int idx = tail + tid;
+        const float wm = ggml_cuda_cast<float>(ggml_cuda_cast<T_wire>(sendbuf[idx]));
+        const float fa = ggml_cuda_cast<float>(*((const volatile T_wire *)&my_from_a[idx]));
+        const float fb = ggml_cuda_cast<float>(*((const volatile T_wire *)&my_from_b[idx]));
+        const float sum = (my_rank == 0) ? ((wm + fa) + fb) : ((my_rank == 1) ? ((fa + wm) + fb) : ((fa + fb) + wm));
+        recvbuf[idx] = ggml_cuda_cast<T_dst>(sum);
+    }
+}
+
+// Fused Posted-Write P2P 2-GPU AllReduce
+template <typename T_dst, typename T_wire>
+static __global__ void ggml_cuda_ar_p2p_kernel_2(
+        const T_dst  *              sendbuf,
+        T_dst        *              recvbuf,
+        T_wire       * __restrict__ peer_dst,
+        const T_wire * __restrict__ my_from_peer,
+        int                         count,
+        int *                       arrival_mine,
+        const int *                 arrival_other,
+        int                         token) {
+    constexpr int ELEMS_PER_VEC = 16 / sizeof(T_wire);
+    constexpr int ARRIVAL_INTS  = (int)(GGML_CUDA_AR_ARRIVAL_STRIDE / sizeof(int));
+
+    const int tid = threadIdx.x, nt = blockDim.x, bid = blockIdx.x;
+    const int gtid = bid * nt + tid, gnt = gridDim.x * nt;
+    const int count_vec = count / ELEMS_PER_VEC, tail = count_vec * ELEMS_PER_VEC;
+
+    uint4 * p4 = reinterpret_cast<uint4 *>(peer_dst);
+    for (int i = gtid; i < count_vec; i += gnt) {
+        const int off = i * ELEMS_PER_VEC;
+        T_wire wire[ELEMS_PER_VEC];
+        #pragma unroll
+        for (int k = 0; k < ELEMS_PER_VEC; ++k) wire[k] = ggml_cuda_cast<T_wire>(sendbuf[off + k]);
+        ggml_ar_st_wt_u4(&p4[i], *reinterpret_cast<const uint4 *>(wire));
+    }
+    if (bid == 0 && tid < count - tail) {
+        peer_dst[tail + tid] = ggml_cuda_cast<T_wire>(sendbuf[tail + tid]);
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        ggml_cuda_ar_signal_set(arrival_mine + bid * ARRIVAL_INTS, token);
+        __threadfence_system();
+        while (ggml_cuda_ar_signal_get(arrival_other + bid * ARRIVAL_INTS) != token) {
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+            __nanosleep(100);
+#else
+            const unsigned long long t0 = clock64();
+            while (clock64() - t0 < 80ULL) { asm volatile("" ::: "memory"); }
+#endif
+        }
+    }
+    __syncthreads();
+    __threadfence_system();
+    const uint4 * m4 = reinterpret_cast<const uint4 *>(my_from_peer);
+    for (int i = gtid; i < count_vec; i += gnt) {
+        const int off = i * ELEMS_PER_VEC;
+        const uint4 up = ggml_ar_ld_cv_u4(&m4[i]);
+        const T_wire * wp = reinterpret_cast<const T_wire *>(&up);
+        #pragma unroll
+        for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+            const float wm = ggml_cuda_cast<float>(ggml_cuda_cast<T_wire>(sendbuf[off + k]));
+            const float fp = ggml_cuda_cast<float>(wp[k]);
+            recvbuf[off + k] = ggml_cuda_cast<T_dst>(wm + fp);
+        }
+    }
+    if (bid == 0 && tid < count - tail) {
+        const int idx = tail + tid;
+        const float wm = ggml_cuda_cast<float>(ggml_cuda_cast<T_wire>(sendbuf[idx]));
+        const float fp = ggml_cuda_cast<float>(*((const volatile T_wire *)&my_from_peer[idx]));
+        recvbuf[idx] = ggml_cuda_cast<T_dst>(wm + fp);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Pipeline structure
 // ---------------------------------------------------------------------------
@@ -231,7 +561,7 @@ static __global__ void ggml_cuda_ar_add_kernel(
 // from AR N-2 by the time we get to AR N.  acquire_slot's
 // cudaEventSynchronize on ev.ker for both devices makes that consumption
 // explicit before we overwrite host_buf[slot] for the new AR.
-static constexpr int GGML_CUDA_AR_POOL_SIZE = 2;
+static constexpr int GGML_CUDA_AR_POOL_SIZE = 4;
 
 // Maximum chunk size (bytes per GPU) handled by one chunked kernel launch.
 // Larger tensors are reduced by issuing multiple chunked launches.
@@ -335,6 +665,16 @@ struct ggml_cuda_ar_pipeline {
     // memory; CPU never reads/writes -- only the kernel and cudaMemset.
     // Use ggml_cuda_ar_arrival_ptr() to index.
     ggml_cuda_ar_host_mapping arrival;
+
+    // R6: generation-safe stream sync + 2-tier P2P (Fused Posted-Write P2P < p2p_dma_threshold, Event-P2P DMA >= threshold)
+    bool        slot_used[GGML_CUDA_AR_POOL_SIZE];
+    bool        use_stream_sync;
+    bool        use_p2p;
+    bool        use_fp16_wire;
+    int         kernel_blocks;
+    size_t      p2p_slot_bytes;
+    size_t      p2p_dma_threshold;
+    cudaEvent_t ev_p2p_send[GGML_CUDA_MAX_DEVICES][GGML_CUDA_AR_POOL_SIZE];
 };
 
 // Base pointer for the (slot, rank) per-block token block.  The kernel adds
@@ -357,23 +697,43 @@ static uint64_t ggml_cuda_ar_env_u64(const char * name, uint64_t default_value) 
 }
 
 struct ggml_cuda_ar_slot_info {
-    int slot;
-    int token;
+    int  slot;
+    int  token;
+    bool slot_was_used;
 };
 
 static ggml_cuda_ar_slot_info ggml_cuda_ar_acquire_slot(ggml_cuda_ar_pipeline * p) {
-    const int  slot        = static_cast<int>(p->call_count % GGML_CUDA_AR_POOL_SIZE);
-    const bool pool_lapped = p->call_count >= GGML_CUDA_AR_POOL_SIZE;
+    const int  slot          = static_cast<int>(p->call_count % GGML_CUDA_AR_POOL_SIZE);
+    const bool slot_was_used = p->slot_used[slot];
+    p->slot_used[slot]       = true;
     p->call_count++;
+    return { slot, (int) p->call_count, slot_was_used };
+}
 
-    if (pool_lapped) {
-        for (int i = 0; i < p->n_devices; ++i) {
+static void ggml_cuda_ar_wait_slot_reuse(
+        ggml_cuda_ar_pipeline * p,
+        ggml_backend_t        * backends,
+        int                     slot,
+        bool                    slot_was_used) {
+    if (!slot_was_used) {
+        return;
+    }
+    const int n = p->n_devices;
+    if (p->use_stream_sync) {
+        for (int i = 0; i < n; ++i) {
             ggml_cuda_set_device(p->devices[i]);
-            CUDA_CHECK(cudaEventSynchronize(p->ev_pool[i][slot].ker));
+            auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+            cudaStream_t stream = cuda_ctx->stream();
+            for (int r = 0; r < n; ++r) {
+                CUDA_CHECK(cudaStreamWaitEvent(stream, p->ev_pool[r][slot].ker));
+            }
+        }
+    } else {
+        for (int r = 0; r < n; ++r) {
+            ggml_cuda_set_device(p->devices[r]);
+            CUDA_CHECK(cudaEventSynchronize(p->ev_pool[r][slot].ker));
         }
     }
-
-    return { slot, (int) p->call_count };
 }
 
 // Per-AR copy-engine chunk size: env-var override if set, else heuristic
@@ -399,21 +759,23 @@ static void ggml_cuda_ar_wait_for_compute(
 
 ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n_devices) {
 
-    if (n_devices != 2) {
-        GGML_LOG_DEBUG("%s: internal AllReduce only supports n_devices=2 (got %zu); "
+    if (n_devices != 2 && n_devices != 3) {
+        GGML_LOG_DEBUG("%s: internal AllReduce supports n_devices=2 or 3 (got %zu); "
                        "falling back\n", __func__, n_devices);
         return nullptr;
     }
 
-    // The chunked kernel uses __nanosleep (NVIDIA, sm70+) or
-    // __builtin_amdgcn_s_sleep (AMD).
+    bool has_pre_ampere = false;
     for (size_t i = 0; i < n_devices; ++i) {
         const int cc = ggml_cuda_info().devices[devices[i]].cc;
-        if (cc < GGML_CUDA_CC_VOLTA) {
-            GGML_LOG_DEBUG("%s: internal AllReduce requires compute capability >= %d "
+        if (cc < 500) {
+            GGML_LOG_DEBUG("%s: internal AllReduce requires compute capability >= 500 "
                            "(device %d has cc=%d); falling back\n",
-                           __func__, GGML_CUDA_CC_VOLTA, devices[i], cc);
+                           __func__, devices[i], cc);
             return nullptr;
+        }
+        if (cc < GGML_CUDA_CC_AMPERE) {
+            has_pre_ampere = true;
         }
     }
 
@@ -432,7 +794,17 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     // Default 1: BF16 round-trip is always on for F32 inputs (any non-zero
     // ne).  Set GGML_CUDA_AR_BF16_THRESHOLD=0 to disable, or to a larger
     // byte threshold to opt out for small tensors.
-    p->bf16_threshold   = ggml_cuda_ar_env_u64("GGML_CUDA_AR_BF16_THRESHOLD", 1);
+    p->bf16_threshold   = ggml_cuda_ar_env_u64("GGML_CUDA_AR_BF16_THRESHOLD", has_pre_ampere ? 0 : 1);
+    {
+        const char * sync_env = getenv("GGML_CUDA_AR_SYNC_MODE");
+        p->use_stream_sync = !(sync_env && strcmp(sync_env, "host") == 0);
+        p->use_fp16_wire   = ggml_cuda_ar_env_u64("GGML_CUDA_AR_FP16_WIRE", 0) != 0;
+        uint64_t blk = ggml_cuda_ar_env_u64("GGML_CUDA_AR_BLOCKS", has_pre_ampere ? 4 : GGML_CUDA_AR_KERNEL_BLOCKS);
+        if (blk < 1) blk = 1;
+        if (blk > (uint64_t) GGML_CUDA_AR_KERNEL_BLOCKS) blk = (uint64_t) GGML_CUDA_AR_KERNEL_BLOCKS;
+        p->kernel_blocks = (int) blk;
+        p->p2p_dma_threshold = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_DMA_THRESHOLD", 256 * 1024);
+    }
     for (size_t i = 0; i < n_devices; ++i) {
         p->devices[i] = devices[i];
     }
@@ -477,6 +849,14 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
                            __func__, p->devices[i]);
             ggml_cuda_ar_pipeline_free(p);
             return nullptr;
+        }
+        for (int s = 0; s < GGML_CUDA_AR_POOL_SIZE; ++s) {
+            if (cudaEventCreateWithFlags(&p->ev_p2p_send[i][s], cudaEventDisableTiming) != cudaSuccess) {
+                GGML_LOG_ERROR("%s: cudaEventCreate for ev_p2p_send failed for device %d slot %d\n",
+                               __func__, p->devices[i], s);
+                ggml_cuda_ar_pipeline_free(p);
+                return nullptr;
+            }
         }
     }
 
@@ -532,9 +912,47 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
         }
     }
 
-    GGML_LOG_INFO("%s: initialized AllReduce pipeline: %zu GPUs, "
+    p->use_p2p = false;
+    p->p2p_slot_bytes = 0;
+    if (ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P", 1) != 0) {
+        bool all_p2p = true;
+        for (size_t i = 0; i < n_devices && all_p2p; ++i) {
+            for (size_t j = 0; j < n_devices && all_p2p; ++j) {
+                if (i == j) continue;
+                int can = 0;
+                if (cudaDeviceCanAccessPeer(&can, p->devices[i], p->devices[j]) != cudaSuccess || !can) {
+                    all_p2p = false;
+                }
+            }
+        }
+        if (all_p2p) {
+            bool ok_en = true;
+            for (size_t i = 0; i < n_devices && ok_en; ++i) {
+                ggml_cuda_set_device(p->devices[i]);
+                for (size_t j = 0; j < n_devices && ok_en; ++j) {
+                    if (i == j) continue;
+                    cudaError_t rc = cudaDeviceEnablePeerAccess(p->devices[j], 0);
+                    if (rc == cudaErrorPeerAccessAlreadyEnabled) {
+                        cudaGetLastError();
+                    } else if (rc != cudaSuccess) {
+                        cudaGetLastError();
+                        ok_en = false;
+                    }
+                }
+            }
+            if (ok_en) {
+                p->use_p2p = true;
+                p->p2p_slot_bytes = p->copy_bytes / ((size_t) GGML_CUDA_AR_POOL_SIZE * (n_devices - 1));
+                p->p2p_slot_bytes &= ~(size_t) 255;
+            }
+        }
+    }
+
+    GGML_LOG_INFO("%s: initialized AllReduce pipeline: %zu GPUs, p2p=%d (%zu KB/slot, dma>=%zu KB), fp16_wire=%d, sync=%s, blocks=%d, "
                   "%zu KB chunked kernel staging + %zu MB copy-engine staging per GPU\n",
-                  __func__, n_devices, p->buf_bytes >> 10, p->copy_bytes >> 20);
+                  __func__, n_devices, (int) p->use_p2p, p->p2p_slot_bytes >> 10, p->p2p_dma_threshold >> 10,
+                  (int) p->use_fp16_wire, p->use_stream_sync ? "stream" : "host", p->kernel_blocks,
+                  p->buf_bytes >> 10, p->copy_bytes >> 20);
 
     return p;
 }
@@ -567,6 +985,7 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
             }
             if (p->ev_pool[i][s].h2d) { CUDA_CHECK(cudaEventDestroy(p->ev_pool[i][s].h2d)); }
             if (p->ev_pool[i][s].ker) { CUDA_CHECK(cudaEventDestroy(p->ev_pool[i][s].ker)); }
+            if (p->ev_p2p_send[i][s]) { CUDA_CHECK(cudaEventDestroy(p->ev_p2p_send[i][s])); }
         }
         if (p->host_large_read_done[i]) {
             ggml_cuda_set_device(p->devices[i]);
@@ -604,34 +1023,36 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
         const bool              compute[GGML_CUDA_MAX_DEVICES],
         int64_t                 ne,
         size_t                  nbytes) {
-    GGML_ASSERT(p->n_devices == 2);
+    const int n = p->n_devices;
+    GGML_ASSERT(n == 2 || n == 3);
     GGML_ASSERT(nbytes <= p->copy_bytes);
     GGML_ASSERT(ne <= std::numeric_limits<int>::max());
 
     const size_t chunk_bytes = ggml_cuda_ar_chunk_bytes(p, nbytes);
     GGML_ASSERT(chunk_bytes > 0);
 
-    const int slot = ggml_cuda_ar_acquire_slot(p).slot;
+    const auto [slot, _copy_tok, slot_was_used] = ggml_cuda_ar_acquire_slot(p);
+    GGML_UNUSED(_copy_tok);
+    ggml_cuda_ar_wait_slot_reuse(p, backends, slot, slot_was_used);
     const size_t copy_chunks = (nbytes + chunk_bytes - 1) / chunk_bytes;
     GGML_ASSERT(copy_chunks <= GGML_CUDA_AR_COPY_MAX_CHUNKS);
 
-    ggml_backend_cuda_context * cuda_ctx[2] = {};
+    ggml_backend_cuda_context * cuda_ctx[GGML_CUDA_MAX_DEVICES] = {};
 
-    // Stage 1: both GPUs copy their local contribution to pinned host memory.
-    for (int i = 0; i < 2; ++i) {
+    // Stage 1: all GPUs copy their local contribution to pinned host memory.
+    for (int i = 0; i < n; ++i) {
         ggml_cuda_set_device(p->devices[i]);
         cuda_ctx[i] = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
         GGML_ASSERT(cuda_ctx[i]->device == p->devices[i]);
 
         ggml_cuda_ar_wait_for_compute(p, cuda_ctx[i], i, slot);
 
-        // Wait for peer's H2D from our host_large[i] (recorded in the
-        // previous AR's stage 2) to complete before we overwrite host_large[i].
-        // host_large_read_done[peer] = peer finished reading host_large[i].
-        // No-op on the first AR -- no prior record exists.
         if (p->host_large_read_done_valid) {
-            const int peer = 1 - i;
-            CUDA_CHECK(cudaStreamWaitEvent(p->streams[i], p->host_large_read_done[peer]));
+            for (int peer = 0; peer < n; ++peer) {
+                if (peer != i) {
+                    CUDA_CHECK(cudaStreamWaitEvent(p->streams[i], p->host_large_read_done[peer]));
+                }
+            }
         }
 
         if (!compute[i]) {
@@ -650,59 +1071,91 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
         }
     }
 
-    // Stage 2: each GPU waits for each peer D2H chunk, pulls that chunk back to
-    // local device scratch (dev_tmp), then performs one device-local add over
-    // the assembled peer tensor.  The H2Ds run on the AR stream (copy engine)
-    // and the add_kernel runs on the caller's compute stream, so the AR stream
-    // stays pure-copy and avoids an in-stream copy->compute engine switch every
-    // AR.  dev_tmp is single-buffered: the AR stream waits cross-stream on the
-    // prior AR's add_kernel-done event before overwriting it.
-    for (int i = 0; i < 2; ++i) {
-        const int peer = 1 - i;
+    // Stage 2: each GPU pulls each peer's chunks from host_large[peer] -> dev_tmp[i] and adds.
+    for (int i = 0; i < n; ++i) {
         ggml_cuda_set_device(p->devices[i]);
-
-        // Wait for the previous AR's add_kernel (on the compute stream) to
-        // finish reading dev_tmp before our H2D overwrites it.  No-op on the
-        // first copy_impl call.
-        if (p->dev_tmp_kernel_done_valid) {
-            CUDA_CHECK(cudaStreamWaitEvent(p->streams[i], p->dev_tmp_kernel_done[i]));
-        }
-
-        for (size_t c = 0; c < copy_chunks; ++c) {
-            const size_t offset = c * chunk_bytes;
-            const size_t this_bytes = (nbytes - offset) < chunk_bytes ?
-                (nbytes - offset) : chunk_bytes;
-
-            CUDA_CHECK(cudaStreamWaitEvent(p->streams[i], p->ev_pool[peer][slot].cpy[c]));
-            CUDA_CHECK(cudaMemcpyAsync(
-                p->dev_tmp[i] + offset, p->host_large[peer].host + offset, this_bytes,
-                cudaMemcpyHostToDevice, p->streams[i]));
-        }
-
-        // Mark our reads of host_large[peer] complete so peer's next AR can
-        // safely overwrite it.
-        CUDA_CHECK(cudaEventRecord(p->host_large_read_done[i], p->streams[i]));
-
-        // Hand off from AR stream (copy engine) to compute stream: compute
-        // stream waits for all H2Ds to finish, then runs the add_kernel.
-        CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].h2d, p->streams[i]));
-        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx[i]->stream(), p->ev_pool[i][slot].h2d));
+        bool need_wait_dev_tmp = p->dev_tmp_kernel_done_valid;
 
         const int block_size = 256;
         int n_blocks = (int) ((ne + block_size - 1) / block_size);
         if (n_blocks > 1024) {
             n_blocks = 1024;
         }
-        ggml_cuda_ar_add_kernel<T_dst, T_src><<<n_blocks, block_size, 0, cuda_ctx[i]->stream()>>>(
-            dst_buf[i],
-            reinterpret_cast<const T_src *>(p->dev_tmp[i]),
-            (int) ne);
-        CUDA_CHECK(cudaGetLastError());
 
-        // Record dev_tmp-released on the compute stream so the next copy_impl
-        // can wait for the kernel to finish before overwriting dev_tmp.  Also
-        // record AR-done as ev.ker for acquire_slot's pool-wraparound sync.
-        CUDA_CHECK(cudaEventRecord(p->dev_tmp_kernel_done[i], cuda_ctx[i]->stream()));
+        if (n == 3 && sizeof(T_src) != sizeof(T_dst)) {
+            const size_t half_bytes = p->copy_bytes / 2;
+            GGML_ASSERT(nbytes <= half_bytes);
+            if (need_wait_dev_tmp) {
+                CUDA_CHECK(cudaStreamWaitEvent(p->streams[i], p->dev_tmp_kernel_done[i]));
+            }
+            const int peer_a = (i == 0) ? 1 : 0;
+            const int peer_b = (i == 2) ? 1 : 2;
+            for (int p_idx = 0; p_idx < 2; ++p_idx) {
+                const int peer = (p_idx == 0) ? peer_a : peer_b;
+                char * h2d_dst = p->dev_tmp[i] + (p_idx == 0 ? 0 : half_bytes);
+                for (size_t c = 0; c < copy_chunks; ++c) {
+                    const size_t offset = c * chunk_bytes;
+                    const size_t this_bytes = (nbytes - offset) < chunk_bytes ?
+                        (nbytes - offset) : chunk_bytes;
+                    CUDA_CHECK(cudaStreamWaitEvent(p->streams[i], p->ev_pool[peer][slot].cpy[c]));
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        h2d_dst + offset, p->host_large[peer].host + offset, this_bytes,
+                        cudaMemcpyHostToDevice, p->streams[i]));
+                }
+            }
+            CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].h2d, p->streams[i]));
+            CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx[i]->stream(), p->ev_pool[i][slot].h2d));
+            ggml_cuda_ar_add3_kernel<T_dst, T_src><<<n_blocks, block_size, 0, cuda_ctx[i]->stream()>>>(
+                dst_buf[i],
+                reinterpret_cast<const T_src *>(p->dev_tmp[i]),
+                reinterpret_cast<const T_src *>(p->dev_tmp[i] + half_bytes),
+                i,
+                (int) ne);
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaEventRecord(p->dev_tmp_kernel_done[i], cuda_ctx[i]->stream()));
+            need_wait_dev_tmp = true;
+        } else {
+            const bool strict_rank2 = (n == 3 && i == 2 && sizeof(T_src) == sizeof(T_dst));
+            int peer_order[3];
+            int n_steps = 0;
+            if (strict_rank2) {
+                peer_order[0] = 0; peer_order[1] = 1; peer_order[2] = 2; n_steps = 3;
+            } else {
+                for (int peer = 0; peer < n; ++peer) {
+                    if (peer != i) peer_order[n_steps++] = peer;
+                }
+            }
+            for (int step = 0; step < n_steps; ++step) {
+                const int peer = peer_order[step];
+                const bool load_direct = (strict_rank2 && step == 0);
+                if (!load_direct && need_wait_dev_tmp) {
+                    CUDA_CHECK(cudaStreamWaitEvent(p->streams[i], p->dev_tmp_kernel_done[i]));
+                }
+                char * h2d_dst = load_direct ? reinterpret_cast<char *>(dst_buf[i]) : p->dev_tmp[i];
+                for (size_t c = 0; c < copy_chunks; ++c) {
+                    const size_t offset = c * chunk_bytes;
+                    const size_t this_bytes = (nbytes - offset) < chunk_bytes ?
+                        (nbytes - offset) : chunk_bytes;
+                    CUDA_CHECK(cudaStreamWaitEvent(p->streams[i], p->ev_pool[peer][slot].cpy[c]));
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        h2d_dst + offset, p->host_large[peer].host + offset, this_bytes,
+                        cudaMemcpyHostToDevice, p->streams[i]));
+                }
+                CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].h2d, p->streams[i]));
+                CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx[i]->stream(), p->ev_pool[i][slot].h2d));
+                if (!load_direct) {
+                    ggml_cuda_ar_add_kernel<T_dst, T_src><<<n_blocks, block_size, 0, cuda_ctx[i]->stream()>>>(
+                        dst_buf[i],
+                        reinterpret_cast<const T_src *>(p->dev_tmp[i]),
+                        (int) ne);
+                    CUDA_CHECK(cudaGetLastError());
+                    CUDA_CHECK(cudaEventRecord(p->dev_tmp_kernel_done[i], cuda_ctx[i]->stream()));
+                    need_wait_dev_tmp = true;
+                }
+            }
+        }
+
+        CUDA_CHECK(cudaEventRecord(p->host_large_read_done[i], p->streams[i]));
         CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].ker, cuda_ctx[i]->stream()));
     }
     p->host_large_read_done_valid = true;
@@ -725,7 +1178,8 @@ static bool ggml_cuda_ar_allreduce_copy_outer(
         T_dst * const           dst_buf[GGML_CUDA_MAX_DEVICES],
         const bool              compute[GGML_CUDA_MAX_DEVICES],
         int64_t                 ne) {
-    const int64_t outer_max_elems = (int64_t) (p->copy_bytes / sizeof(T_src));
+    const size_t eff_copy_bytes = (p->n_devices == 3 && sizeof(T_src) != sizeof(T_dst)) ? (p->copy_bytes / 2) : p->copy_bytes;
+    const int64_t outer_max_elems = (int64_t) (eff_copy_bytes / sizeof(T_src));
     GGML_ASSERT(outer_max_elems > 0);
 
     bool ok = true;
@@ -745,6 +1199,141 @@ static bool ggml_cuda_ar_allreduce_copy_outer(
     return ok;
 }
 
+template <typename T_dst>
+static bool ggml_cuda_ar_allreduce_p2p_dma(
+        ggml_cuda_ar_pipeline * p,
+        ggml_backend_t        * backends,
+        ggml_tensor           ** tensors,
+        const bool              compute[GGML_CUDA_MAX_DEVICES],
+        int64_t                 ne) {
+    const int n = p->n_devices;
+    GGML_ASSERT(n == 2 || n == 3);
+    const int64_t max_elems = (int64_t) (p->p2p_slot_bytes / sizeof(T_dst));
+    GGML_ASSERT(max_elems > 0);
+
+    ggml_backend_cuda_context * cuda_ctx[GGML_CUDA_MAX_DEVICES] = {};
+    for (int i = 0; i < n; ++i) {
+        cuda_ctx[i] = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+        GGML_ASSERT(cuda_ctx[i]->device == p->devices[i]);
+    }
+
+    for (int64_t chunk_start = 0; chunk_start < ne; chunk_start += max_elems) {
+        const int64_t chunk_elems = std::min(max_elems, ne - chunk_start);
+        const size_t  chunk_bytes = (size_t) chunk_elems * sizeof(T_dst);
+
+        const auto [slot, _p2p_tok, slot_was_used] = ggml_cuda_ar_acquire_slot(p);
+        GGML_UNUSED(_p2p_tok);
+
+        for (int i = 0; i < n; ++i) {
+            ggml_cuda_set_device(p->devices[i]);
+            CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].app, cuda_ctx[i]->stream()));
+            CUDA_CHECK(cudaStreamWaitEvent(p->streams[i], p->ev_pool[i][slot].app));
+            if (slot_was_used) {
+                for (int r = 0; r < n; ++r) {
+                    if (r != i) {
+                        CUDA_CHECK(cudaStreamWaitEvent(p->streams[i], p->ev_pool[r][slot].ker));
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < n; ++i) {
+            ggml_cuda_set_device(p->devices[i]);
+            T_dst * my_data = static_cast<T_dst *>(tensors[i]->data) + chunk_start;
+            if (!compute[i]) {
+                CUDA_CHECK(cudaMemsetAsync(my_data, 0, chunk_bytes, p->streams[i]));
+            }
+            for (int dst = 0; dst < n; ++dst) {
+                if (dst == i) continue;
+                const int pslot = (n == 2) ? 0 : ((dst == 0) ? (i == 1 ? 0 : 1) : (i == 0 ? 0 : 1));
+                char * peer_dst = p->dev_tmp[dst] + ((size_t) slot * (size_t) (n - 1) + (size_t) pslot) * p->p2p_slot_bytes;
+                CUDA_CHECK(cudaMemcpyPeerAsync(peer_dst, p->devices[dst], my_data, p->devices[i], chunk_bytes, p->streams[i]));
+            }
+            CUDA_CHECK(cudaEventRecord(p->ev_p2p_send[i][slot], p->streams[i]));
+        }
+        const int block_size = 256;
+        int n_blocks = (int) ((chunk_elems + block_size - 1) / block_size);
+        if (n_blocks > 1024) n_blocks = 1024;
+        for (int i = 0; i < n; ++i) {
+            ggml_cuda_set_device(p->devices[i]);
+            cudaStream_t stream = cuda_ctx[i]->stream();
+            for (int r = 0; r < n; ++r) {
+                CUDA_CHECK(cudaStreamWaitEvent(stream, p->ev_p2p_send[r][slot]));
+            }
+            T_dst * my_data = static_cast<T_dst *>(tensors[i]->data) + chunk_start;
+            if (n == 2) {
+                const T_dst * peer_buf = reinterpret_cast<const T_dst *>(p->dev_tmp[i] + (size_t) slot * p->p2p_slot_bytes);
+                ggml_cuda_ar_add_kernel<T_dst, T_dst><<<n_blocks, block_size, 0, stream>>>(my_data, peer_buf, (int) chunk_elems);
+            } else {
+                const T_dst * peer_a = reinterpret_cast<const T_dst *>(p->dev_tmp[i] + ((size_t) slot * 2 + 0) * p->p2p_slot_bytes);
+                const T_dst * peer_b = reinterpret_cast<const T_dst *>(p->dev_tmp[i] + ((size_t) slot * 2 + 1) * p->p2p_slot_bytes);
+                ggml_cuda_ar_add3_kernel<T_dst, T_dst><<<n_blocks, block_size, 0, stream>>>(my_data, peer_a, peer_b, i, (int) chunk_elems);
+            }
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].ker, stream));
+        }
+    }
+    return true;
+}
+
+template <typename T_dst, typename T_wire>
+static bool ggml_cuda_ar_allreduce_p2p_fused(
+        ggml_cuda_ar_pipeline * p,
+        ggml_backend_t        * backends,
+        ggml_tensor           ** tensors,
+        const bool              compute[GGML_CUDA_MAX_DEVICES],
+        int64_t                 ne) {
+    const int n = p->n_devices;
+    GGML_ASSERT(n == 2 || n == 3);
+    const int64_t max_elems = (int64_t) (p->p2p_slot_bytes / sizeof(T_wire));
+    GGML_ASSERT(max_elems > 0);
+
+    for (int64_t chunk_start = 0; chunk_start < ne; chunk_start += max_elems) {
+        const int64_t chunk_elems = std::min(max_elems, ne - chunk_start);
+        const size_t  chunk_dst_bytes = (size_t) chunk_elems * sizeof(T_dst);
+
+        const auto [slot, token, slot_was_used] = ggml_cuda_ar_acquire_slot(p);
+        ggml_cuda_ar_wait_slot_reuse(p, backends, slot, slot_was_used);
+
+        for (int i = 0; i < n; ++i) {
+            ggml_cuda_set_device(p->devices[i]);
+            auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+            cudaStream_t stream = cuda_ctx->stream();
+            T_dst * data = static_cast<T_dst *>(tensors[i]->data) + chunk_start;
+            if (!compute[i]) {
+                CUDA_CHECK(cudaMemsetAsync(data, 0, chunk_dst_bytes, stream));
+            }
+            if (n == 2) {
+                const int peer = 1 - i;
+                T_wire * peer_dst = reinterpret_cast<T_wire *>(p->dev_tmp[peer] + (size_t) slot * p->p2p_slot_bytes);
+                const T_wire * my_from = reinterpret_cast<const T_wire *>(p->dev_tmp[i] + (size_t) slot * p->p2p_slot_bytes);
+                ggml_cuda_ar_p2p_kernel_2<T_dst, T_wire><<<dim3(p->kernel_blocks), dim3(256), 0, stream>>>(
+                    data, data, peer_dst, my_from, (int) chunk_elems,
+                    ggml_cuda_ar_arrival_ptr(p, slot, i),
+                    ggml_cuda_ar_arrival_ptr(p, slot, peer),
+                    token);
+            } else {
+                const int pa = (i == 0) ? 1 : 0;
+                const int pb = (i == 2) ? 1 : 2;
+                const int sa = (pa == 0) ? (i == 1 ? 0 : 1) : (i == 0 ? 0 : 1);
+                const int sb = (pb == 0) ? (i == 1 ? 0 : 1) : (i == 0 ? 0 : 1);
+                T_wire * peer_a_dst = reinterpret_cast<T_wire *>(p->dev_tmp[pa] + ((size_t) slot * 2 + (size_t) sa) * p->p2p_slot_bytes);
+                T_wire * peer_b_dst = reinterpret_cast<T_wire *>(p->dev_tmp[pb] + ((size_t) slot * 2 + (size_t) sb) * p->p2p_slot_bytes);
+                const T_wire * my_a = reinterpret_cast<const T_wire *>(p->dev_tmp[i] + ((size_t) slot * 2 + 0) * p->p2p_slot_bytes);
+                const T_wire * my_b = reinterpret_cast<const T_wire *>(p->dev_tmp[i] + ((size_t) slot * 2 + 1) * p->p2p_slot_bytes);
+                ggml_cuda_ar_p2p_kernel_3<T_dst, T_wire><<<dim3(p->kernel_blocks), dim3(256), 0, stream>>>(
+                    data, data, peer_a_dst, peer_b_dst, my_a, my_b, i, (int) chunk_elems,
+                    ggml_cuda_ar_arrival_ptr(p, slot, 0),
+                    ggml_cuda_ar_arrival_ptr(p, slot, 1),
+                    ggml_cuda_ar_arrival_ptr(p, slot, 2),
+                    token);
+            }
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].ker, stream));
+        }
+    }
+    return true;
+}
+
 bool ggml_cuda_ar_allreduce(
         ggml_cuda_ar_pipeline * p,
         ggml_backend_t        * backends,
@@ -752,7 +1341,7 @@ bool ggml_cuda_ar_allreduce(
     GGML_ASSERT(p != nullptr);
 
     const int n = p->n_devices;
-    GGML_ASSERT(n == 2);
+    GGML_ASSERT(n == 2 || n == 3);
 
     const ggml_type input_type = tensors[0]->type;
     GGML_ASSERT(input_type == GGML_TYPE_F32 || input_type == GGML_TYPE_F16 || input_type == GGML_TYPE_BF16);
@@ -779,6 +1368,27 @@ bool ggml_cuda_ar_allreduce(
     bool compute_flag[GGML_CUDA_MAX_DEVICES] = {};
     for (int i = 0; i < n; ++i) {
         compute_flag[i] = (tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+    }
+
+    if (p->use_p2p) {
+        if (input_nbytes >= p->p2p_dma_threshold) {
+            switch (input_type) {
+                case GGML_TYPE_F32:  return ggml_cuda_ar_allreduce_p2p_dma<float>(p, backends, tensors, compute_flag, ne);
+                case GGML_TYPE_F16:  return ggml_cuda_ar_allreduce_p2p_dma<half>(p, backends, tensors, compute_flag, ne);
+                case GGML_TYPE_BF16: return ggml_cuda_ar_allreduce_p2p_dma<nv_bfloat16>(p, backends, tensors, compute_flag, ne);
+                default: GGML_ASSERT(false);
+            }
+        } else {
+            if (input_type == GGML_TYPE_F32 && p->use_fp16_wire) {
+                return ggml_cuda_ar_allreduce_p2p_fused<float, half>(p, backends, tensors, compute_flag, ne);
+            }
+            switch (input_type) {
+                case GGML_TYPE_F32:  return ggml_cuda_ar_allreduce_p2p_fused<float, float>(p, backends, tensors, compute_flag, ne);
+                case GGML_TYPE_F16:  return ggml_cuda_ar_allreduce_p2p_fused<half, half>(p, backends, tensors, compute_flag, ne);
+                case GGML_TYPE_BF16: return ggml_cuda_ar_allreduce_p2p_fused<nv_bfloat16, nv_bfloat16>(p, backends, tensors, compute_flag, ne);
+                default: GGML_ASSERT(false);
+            }
+        }
     }
 
     // Decide between copy-engine and chunked kernel paths based on the working
@@ -902,11 +1512,10 @@ bool ggml_cuda_ar_allreduce(
             const size_t chunk_elems = remaining_elems < max_chunk_elems ? remaining_elems : max_chunk_elems;
             const size_t chunk_dst_bytes  = chunk_elems * input_type_size;
 
-            const auto [slot, token] = ggml_cuda_ar_acquire_slot(p);
-            const bool last_chunk = chunk_start + (int64_t) chunk_elems == ne;
+            const auto [slot, token, slot_was_used] = ggml_cuda_ar_acquire_slot(p);
+            ggml_cuda_ar_wait_slot_reuse(p, backends, slot, slot_was_used);
 
             for (int i = 0; i < n; ++i) {
-                const int peer = 1 - i;  // valid for n == 2 only
                 ggml_cuda_set_device(p->devices[i]);
                 auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
                 GGML_ASSERT(cuda_ctx->device == p->devices[i]);
@@ -914,23 +1523,36 @@ bool ggml_cuda_ar_allreduce(
 
                 char * data = static_cast<char *>(tensors[i]->data) + chunk_start * (int64_t) input_type_size;
 
-                // Match NCCL/meta-backend semantics: inactive shards contribute
-                // zeros.  On the BF16 path the F32 tensor data was already
-                // zeroed up-front (above), so per-chunk zeroing isn't needed.
                 if (!compute_flag[i] && !use_bf16) {
                     CUDA_CHECK(cudaMemsetAsync(data, 0, chunk_dst_bytes, stream));
                 }
 
 #define LAUNCH_AR_KERNEL(T_dst, T_wire) \
-                ggml_cuda_ar_kernel<T_dst, T_wire><<<dim3(GGML_CUDA_AR_KERNEL_BLOCKS), dim3(256), 0, stream>>>( \
-                    reinterpret_cast<const T_dst *>(data), \
-                    reinterpret_cast<T_dst *>(data), \
-                    reinterpret_cast<T_wire *>(p->host_buf[i].dev + (size_t) slot * p->buf_bytes), \
-                    reinterpret_cast<const T_wire *>(p->host_buf[peer].dev + (size_t) slot * p->buf_bytes), \
-                    static_cast<int>(chunk_elems), \
-                    ggml_cuda_ar_arrival_ptr(p, slot, i), \
-                    ggml_cuda_ar_arrival_ptr(p, slot, peer), \
-                    token)
+                if (n == 2) { \
+                    const int peer = 1 - i; \
+                    ggml_cuda_ar_kernel<T_dst, T_wire><<<dim3(p->kernel_blocks), dim3(256), 0, stream>>>( \
+                        reinterpret_cast<const T_dst *>(data), \
+                        reinterpret_cast<T_dst *>(data), \
+                        reinterpret_cast<T_wire *>(p->host_buf[i].dev + (size_t) slot * p->buf_bytes), \
+                        reinterpret_cast<const T_wire *>(p->host_buf[peer].dev + (size_t) slot * p->buf_bytes), \
+                        static_cast<int>(chunk_elems), \
+                        ggml_cuda_ar_arrival_ptr(p, slot, i), \
+                        ggml_cuda_ar_arrival_ptr(p, slot, peer), \
+                        token); \
+                } else { \
+                    ggml_cuda_ar_kernel_3<T_dst, T_wire><<<dim3(p->kernel_blocks), dim3(256), 0, stream>>>( \
+                        reinterpret_cast<const T_dst *>(data), \
+                        reinterpret_cast<T_dst *>(data), \
+                        reinterpret_cast<T_wire *>(p->host_buf[0].dev + (size_t) slot * p->buf_bytes), \
+                        reinterpret_cast<T_wire *>(p->host_buf[1].dev + (size_t) slot * p->buf_bytes), \
+                        reinterpret_cast<T_wire *>(p->host_buf[2].dev + (size_t) slot * p->buf_bytes), \
+                        i, \
+                        static_cast<int>(chunk_elems), \
+                        ggml_cuda_ar_arrival_ptr(p, slot, 0), \
+                        ggml_cuda_ar_arrival_ptr(p, slot, 1), \
+                        ggml_cuda_ar_arrival_ptr(p, slot, 2), \
+                        token); \
+                }
 
                 if (use_bf16) {
                     GGML_ASSERT(input_type == GGML_TYPE_F32);
@@ -947,9 +1569,7 @@ bool ggml_cuda_ar_allreduce(
 #undef LAUNCH_AR_KERNEL
                 CUDA_CHECK(cudaGetLastError());
 
-                if (last_chunk) {
-                    CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].ker, stream));
-                }
+                CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].ker, stream));
             }
         }
     }

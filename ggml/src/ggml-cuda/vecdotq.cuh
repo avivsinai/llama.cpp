@@ -94,6 +94,27 @@ static __device__ __forceinline__ int2 get_int_from_table_16(const int & q4, con
 #endif
 }
 
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_DP4A
+// Maxwell sm_52 bit-exact signed 4-byte dot product for IQ2/IQ3 grids.
+// All bytes in iq2xxs/iq2xs/iq2s/iq3xxs/iq3s grids are in [0..62] (< 128).
+// Replaces emulated __vcmpne4 + __vsub4 + dp4a (~42 SASS insts) with ~30 insts using XMAD.S16.S16.
+static __device__ __forceinline__ int sm52_iq_dp4a_signed(const uint32_t grid, const uint32_t sign4, const uint32_t u, int sumi) {
+    int16_t g0 = (int16_t)(uint8_t)(grid >>  0); if (sign4 & 1u) g0 = (int16_t)(-g0);
+    int16_t g1 = (int16_t)(uint8_t)(grid >>  8); if (sign4 & 2u) g1 = (int16_t)(-g1);
+    int16_t g2 = (int16_t)(uint8_t)(grid >> 16); if (sign4 & 4u) g2 = (int16_t)(-g2);
+    int16_t g3 = (int16_t)(uint8_t)(grid >> 24); if (sign4 & 8u) g3 = (int16_t)(-g3);
+    sumi += (int)g0 * (int)(int8_t)(u >>  0);
+    sumi += (int)g1 * (int)(int8_t)(u >>  8);
+    sumi += (int)g2 * (int)(int8_t)(u >> 16);
+    sumi += (int)g3 * (int)(int8_t)(u >> 24);
+    return sumi;
+}
+static __device__ __forceinline__ uint32_t sm52_unpack_ksigns_raw(const uint8_t v) {
+    return (uint32_t)(v ^ ((__popc(v) & 1u) << 7));
+}
+#endif
+
 static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     // v is a 7 bit int, with the 8th sign being encodable as popcnt
     // with xor we can "correct" the bit instead of having to mask
@@ -469,9 +490,15 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1_impl_mmvq(
             const int vil = (vl[j] >> (2*i)) & 0x03030303;
             const int vih = ((vh[j] >> i) << 2) & 0x04040404;
 
-            // (vil | vih) - 4 for each byte, the - 4 is done by the second dp4a
+            // (vil | vih) - 4 for each byte. On pre-dp4a GPUs (sm_52), sign-extend 3-bit signed in 2 ops -> 1 dp4a (bit-exact!)
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < GGML_CUDA_CC_DP4A
+            const uint32_t q3_raw = (uint32_t)(vil | vih);
+            const int q3_s = (int)((q3_raw + 0x7C7C7C7Cu) ^ 0x80808080u);
+            sumi = ggml_cuda_dp4a(q3_s, u[VDR_Q3_K_Q8_1_MMVQ*i + j], sumi);
+#else
             sumi = ggml_cuda_dp4a(vil | vih,  u[VDR_Q3_K_Q8_1_MMVQ*i + j], sumi); // SIMD dot product
             sumi = ggml_cuda_dp4a(0xFCFCFCFC, u[VDR_Q3_K_Q8_1_MMVQ*i + j], sumi);
+#endif
         }
 
         sumf += d8[i] * (sumi * sc);
@@ -641,9 +668,15 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
             const int vil = (vl[j] >> (4*i)) & 0x0F0F0F0F;
             const int vih = ((vh[j] >> (4*i)) << 4) & 0x30303030;
 
-            // (vil | vih) - 32 for each byte, the - 32 is done by the second dp4a
+            // (vil | vih) - 32 for each byte. On pre-dp4a GPUs (sm_52), sign-extend 6-bit signed in 2 ops -> 1 dp4a (bit-exact!)
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < GGML_CUDA_CC_DP4A
+            const uint32_t q6_raw = (uint32_t)(vil | vih);
+            const int q6_s = (int)((q6_raw + 0x60606060u) ^ 0x80808080u);
+            sumi = ggml_cuda_dp4a(q6_s, u[VDR_Q6_K_Q8_1_MMVQ*i + j], sumi);
+#else
             sumi = ggml_cuda_dp4a(vil | vih,  u[VDR_Q6_K_Q8_1_MMVQ*i + j], sumi); // SIMD dot product
             sumi = ggml_cuda_dp4a(0xE0E0E0E0, u[VDR_Q6_K_Q8_1_MMVQ*i + j], sumi);
+#endif
         }
 
         sumf += d8[i] * (sumi * sc);
@@ -1121,6 +1154,13 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
 #pragma unroll
     for (int k0 = 0; k0 < 8; k0 += 2) {
         const uint2 grid_pos = ((const uint2*)iq2xxs_grid)[aux8[k0/2]];
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_DP4A
+        const uint32_t s8 = sm52_unpack_ksigns_raw(aux32 >> (7 * k0 / 2));
+        const int u0 = get_int_b4(bq8_1[iqs/2].qs, k0 + 0);
+        const int u1 = get_int_b4(bq8_1[iqs/2].qs, k0 + 1);
+        sumi = sm52_iq_dp4a_signed(grid_pos.x, s8,      (uint32_t)u0, sumi);
+        sumi = sm52_iq_dp4a_signed(grid_pos.y, s8 >> 4, (uint32_t)u1, sumi);
+#else
         const uint32_t signs = unpack_ksigns(aux32 >> (7 * k0 / 2));
 
         const int signs0 = __vcmpne4(signs & 0x08040201, 0);
@@ -1132,6 +1172,7 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
         const int grid1 = __vsub4(grid_pos.y ^ signs1, signs1);
         const int u1 = get_int_b4(bq8_1[iqs/2].qs, k0 + 1);
         sumi = ggml_cuda_dp4a(grid1, u1, sumi);
+#endif
     }
 
     const int ls = aux32 >> 27 | 1; // (scale * 2 + 1)
@@ -1158,6 +1199,18 @@ static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
         const uint2 grid_pos = ((const uint2*)iq2xs_grid)[q2[l0/2] & 0x1FF];
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_DP4A
+        const uint32_t s8 = sm52_unpack_ksigns_raw(q2[l0/2] >> 9);
+        const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
+        const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
+        if (l0 < 4) {
+            sumi0 = sm52_iq_dp4a_signed(grid_pos.x, s8,      (uint32_t)u0, sumi0);
+            sumi0 = sm52_iq_dp4a_signed(grid_pos.y, s8 >> 4, (uint32_t)u1, sumi0);
+        } else {
+            sumi1 = sm52_iq_dp4a_signed(grid_pos.x, s8,      (uint32_t)u0, sumi1);
+            sumi1 = sm52_iq_dp4a_signed(grid_pos.y, s8 >> 4, (uint32_t)u1, sumi1);
+        }
+#else
         const uint32_t signs = unpack_ksigns(q2[l0/2] >> 9);
 
         const int signs0 = __vcmpne4(signs & 0x08040201, 0);
@@ -1175,6 +1228,7 @@ static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
             sumi1 = ggml_cuda_dp4a(grid_l, u0, sumi1);
             sumi1 = ggml_cuda_dp4a(grid_h, u1, sumi1);
         }
+#endif
     }
     const int sumi = (sumi0*ls0 + sumi1*ls1 + (sumi0 + sumi1)/2)/4;
     const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs/2].ds);
@@ -1206,6 +1260,18 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
     for (int l0 = 0; l0 < 8; l0 += 2) {
         const int * grid_pos = (const int *)(iq2s_grid + (qs[l0/2] | ((qh << (8-l0)) & 0x300)));
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_DP4A
+        const uint32_t s8 = signs_packed_8[l0/2];
+        const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
+        const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
+        if (l0 < 4) {
+            sumi0 = sm52_iq_dp4a_signed((uint32_t)grid_pos[0], s8,      (uint32_t)u0, sumi0);
+            sumi0 = sm52_iq_dp4a_signed((uint32_t)grid_pos[1], s8 >> 4, (uint32_t)u1, sumi0);
+        } else {
+            sumi1 = sm52_iq_dp4a_signed((uint32_t)grid_pos[0], s8,      (uint32_t)u0, sumi1);
+            sumi1 = sm52_iq_dp4a_signed((uint32_t)grid_pos[1], s8 >> 4, (uint32_t)u1, sumi1);
+        }
+#else
         const int signs0 = __vcmpne4(((signs_packed_8[l0/2] & 0x03) << 7) | ((signs_packed_8[l0/2] & 0x0C) << 21), 0x00000000);
         const int signs1 = __vcmpne4(((signs_packed_8[l0/2] & 0x30) << 3) | ((signs_packed_8[l0/2] & 0xC0) << 17), 0x00000000);
 
@@ -1222,6 +1288,7 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
             sumi1 = ggml_cuda_dp4a(grid_l, u0, sumi1);
             sumi1 = ggml_cuda_dp4a(grid_h, u1, sumi1);
         }
+#endif
     }
     const int sumi = (sumi0*ls0 + sumi1*ls1 + (sumi0 + sumi1)/2)/4;
 
@@ -1245,6 +1312,13 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
         const int2 grid_pos = make_int2(iq3xxs_grid[q3[l0 + 0]], iq3xxs_grid[q3[l0 + 1]]);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_DP4A
+        const uint32_t s8 = sm52_unpack_ksigns_raw(aux32 >> (7*l0/2));
+        const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
+        const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
+        sumi = sm52_iq_dp4a_signed((uint32_t)grid_pos.x, s8,      (uint32_t)u0, sumi);
+        sumi = sm52_iq_dp4a_signed((uint32_t)grid_pos.y, s8 >> 4, (uint32_t)u1, sumi);
+#else
         const uint32_t signs = unpack_ksigns(aux32 >> (7*l0/2));
 
         const int signs0 = __vcmpne4(signs & 0x08040201, 0);
@@ -1259,6 +1333,7 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
 
         sumi = ggml_cuda_dp4a(grid_l, u0, sumi);
         sumi = ggml_cuda_dp4a(grid_h, u1, sumi);
+#endif
     }
 
     const int ls = aux32 >> 28;
@@ -1291,6 +1366,13 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
             iq3s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
             iq3s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_DP4A
+        const uint32_t s8 = signs_packed_8[l0/2];
+        const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
+        const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
+        sumi = sm52_iq_dp4a_signed((uint32_t)grid_pos.x, s8,      (uint32_t)u0, sumi);
+        sumi = sm52_iq_dp4a_signed((uint32_t)grid_pos.y, s8 >> 4, (uint32_t)u1, sumi);
+#else
         const int signs0 = __vcmpne4(((signs_packed_8[l0/2] & 0x03) << 7) | ((signs_packed_8[l0/2] & 0x0C) << 21), 0x00000000);
         const int signs1 = __vcmpne4(((signs_packed_8[l0/2] & 0x30) << 3) | ((signs_packed_8[l0/2] & 0xC0) << 17), 0x00000000);
 
@@ -1302,6 +1384,7 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
 
         sumi = ggml_cuda_dp4a(grid_l, u0, sumi);
         sumi = ggml_cuda_dp4a(grid_h, u1, sumi);
+#endif
     }
 
     sumi *= 1 + 2*((bq3->scales[iqs/4] >> ((iqs << 1) & 0x04)) & 0x0F);
