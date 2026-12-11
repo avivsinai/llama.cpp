@@ -4882,6 +4882,55 @@ struct test_unary_scale_fusion : public test_case {
     }
 };
 
+// Shared-expert gate+sigmoid+mul+add fusion (positive distinct-addend + negative ADD(m, m) self-add guard)
+struct test_shexp_gate_fusion : public test_case {
+    const int64_t ne0;
+    const int64_t n_tok;
+    const bool    self_add;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SHEXP_GATE_FUSION";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        return 1e-6;
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR3(ne0, n_tok, self_add);
+    }
+
+    test_shexp_gate_fusion(int64_t ne0, int64_t n_tok, bool self_add)
+        : ne0(ne0), n_tok(n_tok), self_add(self_add) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w_gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, 1);
+        ggml_tensor * cur    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, n_tok);
+        ggml_tensor * shexp  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, n_tok);
+        ggml_set_name(w_gate, "w_gate");
+        ggml_set_name(cur,    "cur");
+        ggml_set_name(shexp,  "shexp");
+
+        ggml_tensor * gate = ggml_mul_mat(ctx, w_gate, cur);
+        ggml_tensor * sig  = ggml_sigmoid(ctx, gate);
+        ggml_tensor * m    = ggml_mul(ctx, shexp, sig);
+        ggml_tensor * out  = nullptr;
+        if (self_add) {
+            out = ggml_add(ctx, m, m);
+        } else {
+            ggml_tensor * moe = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, n_tok);
+            ggml_set_name(moe, "moe");
+            out = ggml_add(ctx, moe, m);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // SNAKE activation fusion: y = x + sin(a*x)^2 * inv_b
 // CUDA backend matches the naive 5-op chain (mul, sin, sqr, mul, add)
 // and dispatches a single fused kernel.
@@ -12864,6 +12913,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_unary_scale_fusion(GGML_UNARY_OP_GELU,       type, { 256, 16, 1, 1 }, 0.25f, 0.0f, 1.0f, 0.0f, "glu_guard"));
     }
     test_cases.emplace_back(new test_unary_scale_fusion(GGML_UNARY_OP_SIGMOID, GGML_TYPE_F32, { 256, 16, 1, 1 }, 0.25f, 0.0f, 2.0f, 0.0f, "lower"));
+
+    // Shared-expert gate+sigmoid+mul+add fusion (positive controls + ADD(m, m) self-add regression guards)
+    for (int64_t n_tok : { 1, 3, 9 }) {
+        test_cases.emplace_back(new test_shexp_gate_fusion(256, n_tok, false));
+        test_cases.emplace_back(new test_shexp_gate_fusion(256, n_tok, true));
+    }
 
     // SNAKE activation fusion: x + sin(a*x)^2 * inv_b
     for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {

@@ -3410,6 +3410,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 const ggml_tensor * shexp   = (mul_n->src[0] == sig_n) ? mul_n->src[1] : (mul_n->src[1] == sig_n ? mul_n->src[0] : nullptr);
                 const ggml_tensor * moe_out = (add_n->src[0] == mul_n) ? add_n->src[1] : (add_n->src[1] == mul_n ? add_n->src[0] : nullptr);
                 if (shexp && moe_out &&
+                    shexp != sig_n && shexp != node && moe_out != mul_n && moe_out != sig_n && moe_out != node &&
                     w_gate->type == GGML_TYPE_F32 && cur->type == GGML_TYPE_F32 &&
                     shexp->type == GGML_TYPE_F32 && moe_out->type == GGML_TYPE_F32 && add_n->type == GGML_TYPE_F32 &&
                     ggml_is_contiguous(w_gate) && ggml_is_contiguous(cur) &&
@@ -3465,6 +3466,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             const ggml_tensor * shexp   = (mul_n->src[0] == node) ? mul_n->src[1] : (mul_n->src[1] == node ? mul_n->src[0] : nullptr);
             const ggml_tensor * moe_out = (add_n->src[0] == mul_n) ? add_n->src[1] : (add_n->src[1] == mul_n ? add_n->src[0] : nullptr);
             if (gate_in && shexp && moe_out &&
+                shexp != node && moe_out != mul_n && moe_out != node &&
                 ggml_can_fuse_subgraph(cgraph, i, 3, ops3, &out_idx, 1) &&
                 gate_in->type == GGML_TYPE_F32 && shexp->type == GGML_TYPE_F32 &&
                 moe_out->type == GGML_TYPE_F32 && add_n->type == GGML_TYPE_F32 &&
@@ -3686,7 +3688,9 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             cgraph->nodes[i + 1]->src[0] == cgraph->nodes[i]) {
             static constexpr ggml_op ops4[4] = { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
             const int out_idx = i + 3;
-            if (ggml_can_fuse_subgraph(cgraph, i, 4, ops4, &out_idx, 1)) {
+            if (ggml_can_fuse_subgraph(cgraph, i, 4, ops4, &out_idx, 1) &&
+                cgraph->nodes[i + 2]->src[0] != cgraph->nodes[i + 2]->src[1] &&
+                cgraph->nodes[i + 3]->src[0] != cgraph->nodes[i + 3]->src[1]) {
                 add_alloc_deps(i, i + 3);
                 i += 3;
                 continue;
@@ -3697,7 +3701,9 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             cgraph->nodes[i]->ne[0] == 1 && cgraph->nodes[i]->ne[2] == 1 && cgraph->nodes[i]->ne[3] == 1) {
             static constexpr ggml_op ops3[3] = { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
             const int out_idx = i + 2;
-            if (ggml_can_fuse_subgraph(cgraph, i, 3, ops3, &out_idx, 1)) {
+            if (ggml_can_fuse_subgraph(cgraph, i, 3, ops3, &out_idx, 1) &&
+                cgraph->nodes[i + 1]->src[0] != cgraph->nodes[i + 1]->src[1] &&
+                cgraph->nodes[i + 2]->src[0] != cgraph->nodes[i + 2]->src[1]) {
                 add_alloc_deps(i, i + 2);
                 i += 2;
                 continue;
