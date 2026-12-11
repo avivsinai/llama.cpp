@@ -1627,6 +1627,8 @@ void llm_graph_result::reset() {
     t_embd_span   = nullptr;
     t_h_nextn     = nullptr;
 
+    t_logits_shards.clear();
+
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
 
@@ -1668,8 +1670,23 @@ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
 }
 
 void llm_graph_result::set_outputs(const llm_graph_params & params) {
+    GGML_ASSERT(t_logits == nullptr || t_logits_shards.empty());
     if (t_logits != nullptr) {
         ggml_set_output(t_logits);
+    }
+    // Launch peer projections before the producer's local projection. Keep vocabulary order for readback.
+    if (!t_logits_shards.empty()) {
+        const auto producer = params.model->dev_output();
+        for (bool local : { false, true }) {
+            for (const auto & shard : t_logits_shards) {
+                auto * weight = shard.first->src[0];
+                auto * device = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(weight->buffer));
+                if ((device == producer) == local) {
+                    ggml_set_output(shard.first);
+                    ggml_build_forward_expand(gf, shard.first);
+                }
+            }
+        }
     }
     if (t_embd != nullptr) {
         ggml_set_output(t_embd);
@@ -4601,7 +4618,7 @@ void llm_graph_context::build_pooling(
 
     if (!cparams.embeddings) {
         // a graph without logits still computes t_embd, so that it is never empty
-        if (res->t_logits == nullptr && res->t_embd != nullptr) {
+        if (!res->has_logits() && res->t_embd != nullptr) {
             ggml_build_forward_expand(gf, res->t_embd);
         }
         return;
@@ -4702,9 +4719,10 @@ void llm_graph_context::build_logits() const {
     // a pooled embeddings context outputs one vector per sequence, so its graph skips the LM head
     if (cparams.embeddings && pooling_type != LLAMA_POOLING_TYPE_NONE) {
         res->t_logits = nullptr;
+        res->t_logits_shards.clear();
     }
 
-    // the models declare t_logits without expanding it, so the LM head is computed only when it is expanded here
+    // the models declare logits without expanding them, so the LM head is computed only when it is expanded here
     if (res->t_logits != nullptr) {
         ggml_build_forward_expand(gf, res->t_logits);
     }

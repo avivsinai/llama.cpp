@@ -582,9 +582,26 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
-    cb(cur, "result_output", -1);
-    res->t_logits = cur;
+    if (!model.output_shards.empty() && samplers.empty() && loras->empty() && !cparams.training && !cparams.cb_eval &&
+        params.gtype != LLM_GRAPH_TYPE_ENCODER && (!cparams.embeddings || pooling_type == LLAMA_POOLING_TYPE_NONE)) {
+        // Keep the shared hidden states on the output device before broadcasting them.
+        for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+            auto * backend = ggml_backend_sched_get_backend(sched, i);
+            if (ggml_backend_get_device(backend) == model.dev_output() && ggml_backend_supports_op(backend, cur)) {
+                ggml_backend_sched_set_tensor_backend(sched, cur, backend);
+                break;
+            }
+        }
+        for (const auto & shard : model.output_shards) {
+            ggml_tensor * logits = ggml_mul_mat(ctx0, shard.weight, cur);
+            ggml_format_name(logits, "result_output-%" PRId64, shard.row0);
+            res->t_logits_shards.emplace_back(logits, shard.row0);
+        }
+    } else {
+        cur = build_lora_mm(model.output, cur);
+        cb(cur, "result_output", -1);
+        res->t_logits = cur;
+    }
 }
 
 llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
@@ -677,7 +694,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    cur = build_lora_mm(model.output_mtp ? model.output_mtp : model.output, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
@@ -737,6 +754,9 @@ public:
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
                               ubatch, new_pool_pos);
+        if (prefix_mask) {
+            mctx->set_input_kpool_prefix_mask(prefix_mask, ubatch);
+        }
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -761,6 +781,7 @@ public:
     }
 
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
+    ggml_tensor * prefix_mask   = nullptr; // [n_kv, n_tokens] causal mask in QSA cell order
     ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]         cell caching each block's pooled key
     ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block, n_kv sentinel for the padded blocks
     ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens]
@@ -804,6 +825,12 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
 
     inp->n_kv  = mctx_idx->get_n_kv();
     inp->n_new = mctx_hyb->get_n_kpool_new();
+    // When every live k-pool fits inside indexer_top_k, top-k selection retains all causal cells.
+    if (n_pool > 0 && n_pool - 1 <= hparams.indexer_top_k / kpool) {
+        const ggml_type type = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        inp->prefix_mask = ggml_new_tensor_2d(ctx0, type, inp->n_kv, n_tokens);
+        ggml_set_input(inp->prefix_mask);
+    }
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
 
@@ -870,6 +897,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+    // Keep raw and pooled keys valid so transitions past indexer_top_k remain exact,
+    // but bypass indexer Q projection, scoring, top-k, and mask scatter while all pools fit.
+    if (inp_kpool->prefix_mask) {
+        return inp_kpool->prefix_mask;
+    }
+
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);

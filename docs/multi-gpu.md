@@ -30,6 +30,12 @@ Set with `--split-mode` / `-sm`.
 
 ---
 
+## Qwen4 output projection on CUDA
+
+With `--split-mode layer`, set `LLAMA_CUDA_SHARD_OUTPUT=1` at model load to distribute an untied 2048-wide Q6_K vocabulary projection across the CUDA devices holding the model. Each device returns its vocabulary rows directly to the host logits buffer. This option is off by default.
+
+The model keeps its original output weight for LoRA, backend sampling and MTP. The shard copies use one extra output weight across the devices (about 398 MiB total for a 248,320-token vocabulary). The load log reports the shard count when active. If the shards do not fit, inference uses the original weight.
+
 ## Command-line arguments reference
 
 | Short | Long | Value | Default | Notes |

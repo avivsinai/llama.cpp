@@ -9,6 +9,7 @@
 #include "ngram-map.h"
 #include "ngram-mod.h"
 #include "sampling.h"
+#include "speculative-sam.h"
 
 #include <algorithm>
 #include <cassert>
@@ -74,6 +75,7 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"draft-simple",   COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE},
     {"draft-eagle3",   COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3},
     {"draft-mtp",      COMMON_SPECULATIVE_TYPE_DRAFT_MTP},
+    {"draft-sam",      COMMON_SPECULATIVE_TYPE_DRAFT_SAM},
     {"draft-dflash",   COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH},
     {"draft-dspark",   COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK},
     {"draft-dflash2",  COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2},
@@ -208,6 +210,8 @@ struct common_speculative_impl {
 
     virtual bool process(const common_batch & batch) = 0;
 
+    virtual void on_context_shift(llama_seq_id /*seq_id*/, const llama_tokens & /*prompt*/) {}
+
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
@@ -216,6 +220,8 @@ struct common_speculative_impl {
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
 };
+
+#include "speculative-sam-adapter.inc"
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
     common_params_speculative_draft params;
@@ -2031,6 +2037,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             s.reset(common_sampler_init(llama_get_model(ctx_dft), sparams));
         }
 
+        const int32_t mtp_draft_vocab = llama_model_mtp_draft_vocab_size(llama_get_model(ctx_dft));
+        if (mtp_draft_vocab > 0) {
+            this->params.backend_sampling = false;
+            SPC_TRC("%s: using compact MTP draft lm_head (%d rows), disabling draft backend_sampling\n", __func__, mtp_draft_vocab);
+        }
+
         // offload draft sampling to the backend
         backend_chains.assign(n_seq, nullptr);
         if (this->params.backend_sampling) {
@@ -2280,11 +2292,28 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // keep track of which sequences are still drafting
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
+        std::vector<float> cum_p(n_seq, 1.0f);
+        float cum_p_min = 0.0f;
+        if (const char * env = std::getenv("LLAMA_MTP_CUM_P_MIN"); env && env[0]) {
+            cum_p_min = std::strtof(env, nullptr);
+        }
+        const llama_model * model_dft = llama_get_model(ctx_dft);
+        const int32_t n_draft_vocab = llama_model_mtp_draft_vocab_size(model_dft);
+        const llama_token * draft_vocab_ids = llama_model_mtp_draft_vocab_ids(model_dft);
+
+        const llama_vocab * vocab_dft = llama_model_get_vocab(model_dft);
+        const int32_t n_vocab_dft = vocab_dft ? llama_vocab_n_tokens(vocab_dft) : 0;
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
 
             if (!dp.drafting) {
+                continue;
+            }
+            if (dp.id_last < 0 || dp.id_last >= n_vocab_dft) {
+                SPC_WRN("skipping draft-mtp for seq %d: invalid id_last=%d (n_vocab=%d)\n",
+                        (int) seq_id, (int) dp.id_last, (int) n_vocab_dft);
+                dp.drafting = false;
                 continue;
             }
 
@@ -2351,38 +2380,114 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 auto * smpl = smpls[seq_id].get();
+                auto & dp = dparams.at(seq_id);
 
-                const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
-                const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
+                llama_token id = LLAMA_TOKEN_NULL;
+                float p_top = 0.0f;
+                const float * h_row = nullptr;
+                std::vector<llama_token_data> compact_cands;
 
-                const auto * cur_p = common_sampler_get_candidates(smpl, true);
+                if (n_draft_vocab > 0 && draft_vocab_ids != nullptr) {
+                    const float * logits = llama_get_logits_ith(ctx_dft, i_last[seq_id]);
+                    h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
 
-                for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
-                    SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
-                            seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
-                            common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
+                    constexpr int K = 10;
+                    llama_token_data topk[K];
+                    int n_top = 0;
+                    float min_top = -INFINITY;
+                    int min_pos = 0;
+
+                    for (int32_t j = 0; j < n_draft_vocab; ++j) {
+                        const float v = logits[j];
+                        if (n_top < K) {
+                            topk[n_top++] = { draft_vocab_ids[j], v, 0.0f };
+                            if (n_top == K) {
+                                min_top = topk[0].logit;
+                                min_pos = 0;
+                                for (int m = 1; m < K; ++m) {
+                                    if (topk[m].logit < min_top) {
+                                        min_top = topk[m].logit;
+                                        min_pos = m;
+                                    }
+                                }
+                            }
+                        } else if (v > min_top) {
+                            topk[min_pos] = { draft_vocab_ids[j], v, 0.0f };
+                            min_top = topk[0].logit;
+                            min_pos = 0;
+                            for (int m = 1; m < K; ++m) {
+                                if (topk[m].logit < min_top) {
+                                    min_top = topk[m].logit;
+                                    min_pos = m;
+                                }
+                            }
+                        }
+                    }
+
+                    std::sort(topk, topk + n_top, [](const llama_token_data & a, const llama_token_data & b) {
+                        return a.logit > b.logit;
+                    });
+                    const float temp = (dp.result_q && dp.temp > 0.0f) ? dp.temp : 1.0f;
+                    const float max_l = topk[0].logit;
+                    float sum_e = 0.0f;
+                    for (int m = 0; m < n_top; ++m) {
+                        topk[m].p = std::exp((topk[m].logit - max_l) / temp);
+                        sum_e += topk[m].p;
+                    }
+                    const float inv_s = sum_e > 0.0f ? 1.0f / sum_e : 0.0f;
+                    for (int m = 0; m < n_top; ++m) {
+                        topk[m].p *= inv_s;
+                    }
+                    p_top = topk[0].p;
+                    id = topk[0].id;
+                    if (dp.result_q) {
+                        compact_cands.assign(topk, topk + n_top);
+                        uint64_t r = (uint64_t) (dp.seed ^ (uint32_t) (dp.pos0 + i) * 2654435761u ^ (uint32_t) seq_id);
+                        r ^= r >> 33; r *= 0xff51afd7ed558ccdULL; r ^= r >> 33;
+                        const float u = (float) (r & 0xFFFFFFu) / (float) 0x1000000u;
+                        float acc = 0.0f;
+                        for (int m = 0; m < n_top; ++m) {
+                            acc += topk[m].p;
+                            if (u <= acc) {
+                                id = topk[m].id;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
+                    h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
+                    const auto * cur_p = common_sampler_get_candidates(smpl, true);
+                    for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+                        SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
+                                seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
+                                common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
+                    }
+                    id = dp.result_q ? id_sampled : cur_p->data[0].id;
+                    p_top = cur_p->data[0].p;
+                    if (dp.result_q) {
+                        compact_cands.assign(cur_p->data, cur_p->data + cur_p->size);
+                    }
                 }
 
-                // add drafted token for each sequence
-                const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
-
-                // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                // only collect very high-confidence draft tokens (per-step + cumulative)
+                cum_p[seq_id] *= p_top;
+                if (p_top < params.p_min || (cum_p_min > 0.0f && cum_p[seq_id] < cum_p_min)) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
                     continue;
                 }
 
-                common_sampler_accept(smpl, id, true);
+                if (n_draft_vocab == 0) {
+                    common_sampler_accept(smpl, id, true);
+                }
 
-                auto & dp = dparams.at(seq_id);
                 auto & result = *dp.result;
-
                 result.push_back(id);
 
-                if (dp.result_q) {
-                    dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                if (dp.result_q && !compact_cands.empty()) {
+                    dp.result_q->emplace_back(std::move(compact_cands));
                 }
 
                 if (params.n_max <= (int) result.size()) {
@@ -2968,6 +3073,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:   return "draft-simple";
         case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:   return "draft-eagle3";
         case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:      return "draft-mtp";
+        case COMMON_SPECULATIVE_TYPE_DRAFT_SAM:      return "draft-sam";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:   return "draft-dflash";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:   return "draft-dspark";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:  return "draft-dflash2";
@@ -3064,6 +3170,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
             case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
                 n_max = std::max(n_max, std::max(0, spec->draft.n_max));
+                break;
+            case COMMON_SPECULATIVE_TYPE_DRAFT_SAM:
+                n_max = std::max(n_max, std::max(0, spec->sam_n_max));
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
                 n_max = std::max(n_max, (int32_t) spec->ngram_simple.size_m);
@@ -3368,10 +3477,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_SAM, params.sam_n_max > 0);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
@@ -3399,6 +3509,14 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3: {
                 impls.push_back(std::make_unique<common_speculative_impl_draft_eagle3>(config.params, n_seq));
+                break;
+            }
+            case COMMON_SPECULATIVE_TYPE_DRAFT_SAM: {
+                if (config.params.draft.ctx_tgt == nullptr) {
+                    throw std::runtime_error("draft-sam requires the target vocabulary");
+                }
+                const auto * vocab = llama_model_get_vocab(llama_get_model(config.params.draft.ctx_tgt));
+                impls.push_back(std::make_unique<common_speculative_impl_draft_sam>(vocab, n_seq, config.params.sam_n_max));
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {
@@ -3574,6 +3692,14 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
         common_time_meas tm(impl->t_begin_us, !impl->gen_perf);
         impl->begin(seq_id, prompt);
         impl->n_call_begin++;
+    }
+}
+
+void common_speculative_on_context_shift(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt) {
+    if (spec) {
+        for (auto & impl : spec->impls) {
+            impl->on_context_shift(seq_id, prompt);
+        }
     }
 }
 

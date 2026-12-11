@@ -2733,6 +2733,8 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
     void post_arch_tensors(llama_model_loader & ml) override;
 
     int n_layer_phys() const override { return n_phys; }
+    int n_layer_split() const override { return n_phys; }
+    int layer_split_idx(int il) const override { return layer_phys(il); }
     int layer_phys(int il) const;
 
     int      n_phys     = 0;

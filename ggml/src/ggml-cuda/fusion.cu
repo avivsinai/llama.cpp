@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "fusion.cuh"
 #include "graph.cuh"
 #include "binbcast.cuh"
@@ -9,6 +10,7 @@
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
+#include "planar-q6k.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
 #include "rope.cuh"
@@ -21,6 +23,30 @@
 
 #include <cstring>
 #include <initializer_list>
+
+static __global__ void k_shexp_sigmoid_mul_add_f32(
+        const float * __restrict__ moe_out,
+        const float * __restrict__ shexp,
+        const float * __restrict__ gate_in,
+        float * __restrict__ dst,
+        const int ne0_f4) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= ne0_f4) {
+        return;
+    }
+    const int col = blockIdx.y;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 500
+    const float g = 1.0f / (1.0f + expf(-__ldg(gate_in + col)));
+    const float4 y = __ldg(((const float4 *) moe_out) + (size_t) col * ne0_f4 + idx);
+    const float4 x = __ldg(((const float4 *) shexp)   + (size_t) col * ne0_f4 + idx);
+#else
+    const float g = 1.0f / (1.0f + expf(-gate_in[col]));
+    const float4 y = ((const float4 *) moe_out)[(size_t) col * ne0_f4 + idx];
+    const float4 x = ((const float4 *) shexp)  [(size_t) col * ne0_f4 + idx];
+#endif
+    ((float4 *) dst)[(size_t) col * ne0_f4 + idx] = make_float4(
+        y.x + x.x * g, y.y + x.y * g, y.z + x.z * g, y.w + x.w * g);
+}
 
 // the weight scale forms that the fused gate/up/GLU kernels apply: per-tensor or per-expert, NVFP4 (mmvq/mmq) or F8 (mmvf)
 static bool ggml_cuda_mm_weight_scale_fusable(const ggml_tensor * mm) {
@@ -148,7 +174,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
     return use_mul_mat_vec_f;
 }
 
-bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
+bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const ggml_tensor * gate) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
@@ -157,17 +183,46 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
                                    ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
                                    src0->view_src;
 
-    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const int device = ggml_cuda_get_device();
+    const int cc = ggml_cuda_info().devices[device].cc;
     bool use_mul_mat_vec_q = ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) && !bad_padding_clear &&
                              (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && dst->type == GGML_TYPE_F32;
 
-    // fusion is not universally faster on Pascal
+    // On sm_52 (r22), default to fused MMVQ (1=all including hoisted Q4_K/Q5_K MoE & multi-token planar Q8_0 shexp, 2=MUL_MAT_ID only, 0=off).
     if (cc < GGML_CUDA_CC_VOLTA) {
-        return false;
+        static const int sm52_fuse = []() {
+            const char * v = std::getenv("GGML_CUDA_SM52_FUSE_MMVQ");
+            return (v && *v) ? std::atoi(v) : 1;
+        }();
+        if (sm52_fuse == 0 || (sm52_fuse == 2 && tensor->op != GGML_OP_MUL_MAT_ID)) {
+            return false;
+        }
     }
-    //we only support fusion for ncols_dst = 1
+    // Generally fusion is for ncols_dst == 1; on sm_52 also unlock multi-token (n=2..8) gate+up+GLU on Planar Q8_0 (shared experts).
     if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
-        return false;
+        static const bool sm52_wpr_enabled = []() {
+            const char * v = std::getenv("GGML_CUDA_SM52_WPR");
+            if (!v || v[0] == '\0') {
+                return false;
+            }
+            if (std::strcmp(v, "auto") == 0 || std::strcmp(v, "AUTO") == 0) {
+                return true;
+            }
+            return std::atoi(v) >= 1;
+        }();
+        const bool sm52_planar_q8_multi =
+            sm52_wpr_enabled &&
+            GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_VOLTA &&
+            gate != nullptr &&
+            ggml_get_src_scale(tensor, 0) == nullptr &&
+            ggml_get_src_scale(gate, 0) == nullptr &&
+            dst->ne[1] >= 2 && dst->ne[1] <= MMVQ_MAX_BATCH_SIZE &&
+            src0->type == GGML_TYPE_Q8_0 &&
+            ggml_cuda_planar_q8_0_eligible(src0, device) &&
+            ggml_cuda_planar_q8_0_eligible(gate->src[0], device);
+        if (!sm52_planar_q8_multi) {
+            return false;
+        }
     }
 
     if (tensor->op == GGML_OP_MUL_MAT_ID && dst->ne[2] > get_mmvq_mmid_max_batch(src0->type, cc)) {
@@ -285,7 +340,16 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     }
 
     // The batch size checks are done here, not in ggml_cuda_mul_mat_q_fusion_matches.
-    const ggml_tensor * x_up = up->src[0];
+    const ggml_tensor * x_up   = up->src[0];
+    const ggml_tensor * x_gate = gate->src[0];
+    if ((x_up->type == GGML_TYPE_Q6_K && ggml_cuda_planar_q6k_lookup(x_up->data)) ||
+        (x_gate->type == GGML_TYPE_Q6_K && ggml_cuda_planar_q6k_lookup(x_gate->data))) {
+        return false;
+    }
+    if (x_up->type == GGML_TYPE_Q8_0 &&
+        ggml_cuda_planar_q8_0_lookup(x_up->data) != ggml_cuda_planar_q8_0_lookup(x_gate->data)) {
+        return false;
+    }
     const ggml_tensor * y    = up->src[1];
     const int           cc   = ggml_cuda_info().devices[device].cc;
 
@@ -1075,7 +1139,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
 
         if (ggml_cuda_should_fuse_mul_mat(ffn_up, ffn_gate, glu)) {
             // mmvq quantizes src1 into a pool buffer before the matmul writes, so the output may overlap src1
-            const bool src1_quantized = !ggml_cuda_should_fuse_mul_mat_vec_f(ffn_up, ffn_gate) && ggml_cuda_should_fuse_mul_mat_vec_q(ffn_up);
+            const bool src1_quantized = !ggml_cuda_should_fuse_mul_mat_vec_f(ffn_up, ffn_gate) && ggml_cuda_should_fuse_mul_mat_vec_q(ffn_up, ffn_gate);
             int out_nodes[] = { node_idx + 2 };
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1, src1_quantized ? ffn_up->src[1] : nullptr);
         }
@@ -3026,7 +3090,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 break;
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
+            if (ggml_cuda_should_fuse_mul_mat_vec_q(up, gate)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate->src[0];
                 fusion_data.x_scale    = ggml_get_src_scale(up, 0);
@@ -3149,6 +3213,115 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
         ggml_cuda_op_rms_norm_fused_add(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
         return 2;
+    }
+
+    // Fused shared-expert epilogue: moe_out + ffn_shexp * sigmoid(shared_gate) ({UNARY(SIGMOID), MUL, ADD})
+    if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID &&
+        node->type == GGML_TYPE_F32 && node->ne[0] == 1 && node->ne[2] == 1 && node->ne[3] == 1) {
+        static const bool sm52_shexp_epilogue = []() {
+            const char * v = std::getenv("GGML_CUDA_SM52_SHEXP_EPILOGUE");
+            return (!v || v[0] == '\0') ? true : (std::atoi(v) != 0);
+        }();
+        if (sm52_shexp_epilogue && ggml_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD })) {
+            const ggml_tensor * gate_in = node->src[0];
+            const ggml_tensor * mul_n   = cgraph->nodes[i + 1];
+            ggml_tensor *       add_n   = cgraph->nodes[i + 2];
+            const ggml_tensor * shexp   = (mul_n->src[0] == node) ? mul_n->src[1] : (mul_n->src[1] == node ? mul_n->src[0] : nullptr);
+            const ggml_tensor * moe_out = (add_n->src[0] == mul_n) ? add_n->src[1] : (add_n->src[1] == mul_n ? add_n->src[0] : nullptr);
+            if (gate_in && shexp && moe_out &&
+                gate_in->type == GGML_TYPE_F32 && shexp->type == GGML_TYPE_F32 &&
+                moe_out->type == GGML_TYPE_F32 && add_n->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(gate_in) && ggml_is_contiguous(shexp) &&
+                ggml_is_contiguous(moe_out) && ggml_is_contiguous(add_n) &&
+                ggml_are_same_shape(shexp, moe_out) && ggml_are_same_shape(shexp, add_n) &&
+                shexp->ne[1] == gate_in->ne[1] && shexp->ne[2] == 1 && shexp->ne[3] == 1 &&
+                (shexp->ne[0] % 4) == 0 && shexp->ne[0] > 0 && shexp->ne[1] > 0) {
+                const uintptr_t d0 = (uintptr_t) add_n->data;
+                const uintptr_t d1 = d0 + ggml_nbytes(add_n);
+                const uintptr_t g0 = (uintptr_t) gate_in->data;
+                const uintptr_t g1 = g0 + ggml_nbytes(gate_in);
+                const uintptr_t s0 = (uintptr_t) shexp->data;
+                const uintptr_t s1 = s0 + ggml_nbytes(shexp);
+                const uintptr_t m0 = (uintptr_t) moe_out->data;
+                const uintptr_t m1 = m0 + ggml_nbytes(moe_out);
+                const bool gate_ok  = (d1 <= g0 || g1 <= d0);
+                const bool shexp_ok = (d0 == s0 || d1 <= s0 || s1 <= d0);
+                const bool moe_ok   = (d0 == m0 || d1 <= m0 || m1 <= d0);
+                const bool align_ok = ((d0 | s0 | m0) & 15u) == 0u;
+                if (gate_ok && shexp_ok && moe_ok && align_ok) {
+                    const int ne0_f4 = (int) (shexp->ne[0] / 4);
+                    const dim3 grid((ne0_f4 + 255) / 256, (unsigned) shexp->ne[1]);
+                    const dim3 block(256, 1, 1);
+                    k_shexp_sigmoid_mul_add_f32<<<grid, block, 0, cuda_ctx->stream()>>>(
+                        (const float *) moe_out->data,
+                        (const float *) shexp->data,
+                        (const float *) gate_in->data,
+                        (float *) add_n->data,
+                        ne0_f4);
+                    return 2;
+                }
+            }
+        }
+    }
+
+    // Fused GDN gated RMSNorm: RMS_NORM(x) * w * SIGMOID(z) (with optional VIEW for z_2d in qwen4exp)
+    if (node->op == GGML_OP_RMS_NORM && node->ne[0] == 128 && node->type == GGML_TYPE_F32) {
+        static const bool sm52_norm_sig = []() {
+            const char * v = std::getenv("GGML_CUDA_SM52_NORM_SIGMOID");
+            return (!v || v[0] == '\0') ? true : (std::atoi(v) != 0);
+        }();
+        if (sm52_norm_sig && ggml_cuda_info().devices[cuda_ctx->device].warp_size == 32) {
+            for (int has_view = 0; has_view <= 1; ++has_view) {
+                const int n_ops = has_view ? 5 : 4;
+                if (i + n_ops > cgraph->n_nodes) {
+                    continue;
+                }
+                const ggml_tensor * mul_w = cgraph->nodes[i + 1];
+                const ggml_tensor * view_z = has_view ? cgraph->nodes[i + 2] : nullptr;
+                const ggml_tensor * sig   = cgraph->nodes[i + 2 + has_view];
+                ggml_tensor *       mul_g = cgraph->nodes[i + 3 + has_view];
+                if (mul_w->op != GGML_OP_MUL || (has_view && view_z->op != GGML_OP_VIEW) ||
+                    sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID ||
+                    mul_g->op != GGML_OP_MUL) {
+                    continue;
+                }
+                if (has_view && sig->src[0] != view_z) {
+                    continue;
+                }
+                const ggml_tensor * w = (mul_w->src[0] == node) ? mul_w->src[1] : (mul_w->src[1] == node ? mul_w->src[0] : nullptr);
+                if (w == nullptr || w->type != GGML_TYPE_F32 || !ggml_is_vector(w) || w->ne[0] != 128 || !ggml_is_contiguous(w)) {
+                    continue;
+                }
+                if (!((mul_g->src[0] == mul_w && mul_g->src[1] == sig) || (mul_g->src[1] == mul_w && mul_g->src[0] == sig))) {
+                    continue;
+                }
+                const ggml_tensor * x = node->src[0];
+                const ggml_tensor * z = sig->src[0];
+                if (x->type != GGML_TYPE_F32 || z->type != GGML_TYPE_F32 || mul_w->type != GGML_TYPE_F32 ||
+                    sig->type != GGML_TYPE_F32 || mul_g->type != GGML_TYPE_F32 ||
+                    !ggml_are_same_shape(x, z) || !ggml_are_same_shape(x, mul_g) ||
+                    x->nb[0] != sizeof(float) || z->nb[0] != sizeof(float) || !ggml_is_contiguous(mul_g) ||
+                    ((uintptr_t) x->data & 15u) != 0u || ((uintptr_t) w->data & 15u) != 0u ||
+                    ((uintptr_t) z->data & 15u) != 0u || ((uintptr_t) mul_g->data & 15u) != 0u ||
+                    (x->nb[1] & 15u) != 0u || (x->nb[2] & 15u) != 0u || (x->nb[3] & 15u) != 0u ||
+                    (z->nb[1] & 15u) != 0u || (z->nb[2] & 15u) != 0u || (z->nb[3] & 15u) != 0u) {
+                    continue;
+                }
+                int idxs[4] = { i, i + 1, i + 2 + has_view, i + 3 + has_view };
+                static constexpr ggml_op ops4[4] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
+                int out_idx = i + 3 + has_view;
+                const bool x_same_inplace = (mul_g->data == x->data && ggml_is_contiguous(x));
+                const bool z_same_inplace = (mul_g->data == z->data && ggml_is_contiguous(z));
+                const bool safe_alias =
+                    (!ggml_cuda_tensors_overlap(mul_g, w)) &&
+                    (x_same_inplace || !ggml_cuda_tensors_overlap(mul_g, x)) &&
+                    (z_same_inplace || !ggml_cuda_tensors_overlap(mul_g, z));
+                if (safe_alias && ggml_can_fuse_subgraph_ext(cgraph, idxs, 4, ops4, &out_idx, 1)) {
+                    ggml_cuda_op_rms_norm_mul_sigmoid_fused(*cuda_ctx, node, w, z, mul_g);
+                    return n_ops - 1;
+                }
+            }
+        }
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {

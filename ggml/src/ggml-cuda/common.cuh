@@ -869,6 +869,24 @@ static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, i
 
 #if __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A || defined(GGML_USE_MUSA)
     return __dp4a(a, b, c);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 500
+    // Maxwell sm_52/53 & Pascal sm_60 (P100): 8-inst bit-exact dp4a (4 PRMT + 4 XMAD.S16.S16 .H1)
+    // Non-volatile asm lets ptxas CSE b01/b23 across rpw=4 rows (~6.5 insts/dp4a).
+    uint32_t a01, a23, b01, b23;
+    asm("prmt.b32 %0, %1, 0, 0x9180;" : "=r"(a01) : "r"(a));
+    asm("prmt.b32 %0, %1, 0, 0xb3a2;" : "=r"(a23) : "r"(a));
+    asm("prmt.b32 %0, %1, 0, 0x9180;" : "=r"(b01) : "r"(b));
+    asm("prmt.b32 %0, %1, 0, 0xb3a2;" : "=r"(b23) : "r"(b));
+    int16_t a0, a1, a2, a3, b0, b1, b2, b3;
+    asm("mov.b32 {%0, %1}, %2;" : "=h"(a0), "=h"(a1) : "r"(a01));
+    asm("mov.b32 {%0, %1}, %2;" : "=h"(a2), "=h"(a3) : "r"(a23));
+    asm("mov.b32 {%0, %1}, %2;" : "=h"(b0), "=h"(b1) : "r"(b01));
+    asm("mov.b32 {%0, %1}, %2;" : "=h"(b2), "=h"(b3) : "r"(b23));
+    asm("mad.wide.s16 %0, %1, %2, %0;" : "+r"(c) : "h"(a0), "h"(b0));
+    asm("mad.wide.s16 %0, %1, %2, %0;" : "+r"(c) : "h"(a1), "h"(b1));
+    asm("mad.wide.s16 %0, %1, %2, %0;" : "+r"(c) : "h"(a2), "h"(b2));
+    asm("mad.wide.s16 %0, %1, %2, %0;" : "+r"(c) : "h"(a3), "h"(b3));
+    return c;
 #else // __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A || defined(GGML_USE_MUSA)
     const int8_t * a8 = (const int8_t *) &a;
     const int8_t * b8 = (const int8_t *) &b;

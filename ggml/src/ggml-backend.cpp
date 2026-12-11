@@ -1235,6 +1235,8 @@ struct ggml_backend_sched {
     struct ggml_backend_sched_split * splits;
     int n_splits;
     int splits_capacity;
+    int final_matmul_first_remote;
+    ggml_backend_event_t matmul_inputs_ready[GGML_SCHED_MAX_BACKENDS];
 
     // pipeline parallelism support
     int n_copies;
@@ -1322,6 +1324,96 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
     return buf != NULL &&
         ggml_backend_buffer_get_usage(buf) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
         ggml_backend_buffer_is_host(buf);
+}
+
+static const ggml_tensor * ggml_backend_sched_local_output_matmul(ggml_backend_sched_t sched, const ggml_backend_sched_split & split) {
+    if (split.graph.n_nodes != 1) {
+        return nullptr;
+    }
+
+    const ggml_tensor * node = split.graph.nodes[0];
+    if (node->op != GGML_OP_MUL_MAT || !(node->flags & GGML_TENSOR_FLAG_COMPUTE) || !(node->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+        node->data || node->buffer || node->view_src ||
+        std::any_of(node->src + 2, node->src + GGML_MAX_SRC, [](const ggml_tensor * src) { return src != nullptr; })) {
+        return nullptr;
+    }
+
+    const ggml_tensor * weight = node->src[0];
+    if (!weight || weight->op != GGML_OP_NONE || weight->view_src || !weight->buffer ||
+        weight->buffer->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        return nullptr;
+    }
+
+    const auto buft = sched->bufts[split.backend_id];
+    if (weight->buffer->buft != buft || buft != ggml_backend_get_default_buffer_type(sched->backends[split.backend_id]) ||
+        ggml_backend_buft_is_host(buft)) {
+        return nullptr;
+    }
+
+    // No other split can share this allocator or directly access its allocations.
+    for (int b = 0; b < sched->n_backends; ++b) {
+        if (b != split.backend_id && (sched->bufts[b] == buft || ggml_backend_supports_buft(sched->backends[b], buft))) {
+            return nullptr;
+        }
+    }
+    return node;
+}
+
+static int ggml_backend_sched_plan_final_matmuls(ggml_backend_sched_t sched) {
+    if (sched->n_splits < 2) {
+        return -1;
+    }
+
+    const int last = sched->n_splits - 1;
+    const auto & local = sched->splits[last];
+    if (local.n_inputs != 0) {
+        return -1;
+    }
+
+    const ggml_tensor * local_mm = ggml_backend_sched_local_output_matmul(sched, local);
+    if (!local_mm) {
+        return -1;
+    }
+
+    ggml_tensor * shared = local_mm->src[1];
+    if (!shared || shared->op == GGML_OP_NONE || !(shared->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+        shared->data || shared->buffer || shared->view_src || tensor_backend_id(shared) != local.backend_id) {
+        return -1;
+    }
+
+    // The source stays live for the final local matmul. Each remote matmul only reads its own copy.
+    bool seen[GGML_SCHED_MAX_BACKENDS] = {};
+    seen[local.backend_id] = true;
+    int first_remote = last;
+    for (int i = last - 1; i >= 0; --i) {
+        const auto & remote = sched->splits[i];
+        if (seen[remote.backend_id] || remote.n_inputs != 1 || remote.inputs[0].tensor != shared) {
+            break;
+        }
+
+        const ggml_tensor * remote_mm = ggml_backend_sched_local_output_matmul(sched, remote);
+        const ggml_tensor * copy = ggml_backend_sched_split_input_copy(sched, &remote, 0);
+        if (!remote_mm || !copy || copy != remote_mm->src[1] || copy->data || copy->buffer || copy->view_src) {
+            break;
+        }
+
+        const auto backend = sched->backends[remote.backend_id];
+        if (!backend->iface.event_record || !backend->device || !backend->device->iface.event_synchronize) {
+            return -1;
+        }
+
+        auto & ready = sched->matmul_inputs_ready[remote.backend_id];
+        if (!ready) {
+            ready = ggml_backend_event_new(backend->device);
+        }
+        if (!ready) {
+            return -1;
+        }
+
+        seen[remote.backend_id] = true;
+        first_remote = i;
+    }
+    return first_remote == last ? -1 : first_remote;
 }
 
 static void ggml_backend_sched_graph_inputs_grow(ggml_backend_sched_t sched) {
@@ -2007,6 +2099,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
         ggml_backend_graph_optimize(sched->backends[split->backend_id], &split->graph, &opt_params);
     }
+    sched->final_matmul_first_remote = ggml_backend_sched_plan_final_matmuls(sched);
 
     const auto & alloc_deps = opt_state.alloc_deps;
 
@@ -2353,6 +2446,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     struct ggml_backend_sched_split * splits = sched->splits;
 
     int prev_backend_id = -1;
+    const int final_matmul = sched->n_splits - 1;
+    const int first_remote = sched->callback_eval ? -1 : sched->final_matmul_first_remote;
 
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
@@ -2362,7 +2457,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
         if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
-            if (sched->events[prev_backend_id][sched->cur_copy] != NULL) {
+            if (first_remote >= 0 && split_id == final_matmul) {
+                // Only the input copies can still access buffers outside the remote matmuls' backends.
+                for (int i = first_remote; i < final_matmul; ++i) {
+                    ggml_backend_event_synchronize(sched->matmul_inputs_ready[splits[i].backend_id]);
+                }
+            } else if (sched->events[prev_backend_id][sched->cur_copy] != NULL) {
                 ggml_backend_event_synchronize(sched->events[prev_backend_id][sched->cur_copy]);
             } else {
                 ggml_backend_synchronize(sched->backends[prev_backend_id]);
@@ -2390,6 +2490,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             if (ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
                 ggml_backend_sched_copy_input(sched, split, input_id);
             }
+        }
+
+        if (first_remote >= 0 && split_id >= first_remote && split_id < final_matmul) {
+            ggml_backend_event_record(sched->matmul_inputs_ready[split_backend_id], split_backend);
         }
 
         if (!sched->callback_eval) {
@@ -2528,6 +2632,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
             ggml_backend_event_free(sched->events[b][c]);
         }
         ggml_backend_event_free(sched->prefetch_events[b]);
+        ggml_backend_event_free(sched->matmul_inputs_ready[b]);
     }
     ggml_gallocr_free(sched->galloc);
     ggml_free(sched->ctx);

@@ -853,6 +853,13 @@ struct llama_model {
     struct ggml_tensor * output_res_query = nullptr; // inkling2: query of the final attention-residual mix
     struct ggml_tensor * output_norm_b   = nullptr;
     struct ggml_tensor * output          = nullptr;
+    struct output_shard {
+        ggml_tensor * weight;
+        int64_t row0;
+    };
+    std::vector<output_shard> output_shards;
+    struct ggml_tensor * output_mtp      = nullptr; // optional compact draft lm_head [n_embd, n_vocab_mtp]
+    std::vector<llama_token> output_mtp_ids;        // maps compact row idx -> full vocab token id
     struct ggml_tensor * output_b        = nullptr;
     struct ggml_tensor * output_norm_enc = nullptr;
 
@@ -1076,6 +1083,8 @@ struct llama_model {
 
     // apply Hadamard transform to the lightning indexer keys
     virtual bool lid_k_hdmd() const { return false; }
+    virtual int n_layer_split() const { return (int) hparams.n_layer_all; }
+    virtual int layer_split_idx(int il) const { return il; }
 
     ggml_cgraph * build_graph(const llm_graph_params & params) const;
 
@@ -1148,6 +1157,8 @@ struct llama_model_base : public llama_model {
 
     // helper: make the prism.hadamard rotation and sign tensors for the folded weights
     void load_tensors_hadamard();
+    void load_tensors_mtp_draft_vocab();
+    void load_tensors_output_shards(const llama_model_loader & ml);
 
     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);

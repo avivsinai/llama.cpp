@@ -7,6 +7,37 @@ using namespace ggml_cuda_mma;
 
 #include "mmq.cuh"
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 500 && __CUDA_ARCH__ < GGML_CUDA_CC_DP4A
+static __device__ __forceinline__ void sm52_mmq_unpack_s8x4(
+        const int a, int16_t & a0, int16_t & a1, int16_t & a2, int16_t & a3) {
+    uint32_t a01, a23;
+    asm("prmt.b32 %0, %1, 0, 0x9180;" : "=r"(a01) : "r"(a));
+    asm("prmt.b32 %0, %1, 0, 0xb3a2;" : "=r"(a23) : "r"(a));
+    asm("mov.b32 {%0, %1}, %2;" : "=h"(a0), "=h"(a1) : "r"(a01));
+    asm("mov.b32 {%0, %1}, %2;" : "=h"(a2), "=h"(a3) : "r"(a23));
+}
+
+static __device__ __forceinline__ void sm52_mmq_unpack_u8x4(
+        const int a, int16_t & a0, int16_t & a1, int16_t & a2, int16_t & a3) {
+    uint32_t a01, a23;
+    asm("prmt.b32 %0, %1, 0, 0x4140;" : "=r"(a01) : "r"(a));
+    asm("prmt.b32 %0, %1, 0, 0x4342;" : "=r"(a23) : "r"(a));
+    asm("mov.b32 {%0, %1}, %2;" : "=h"(a0), "=h"(a1) : "r"(a01));
+    asm("mov.b32 {%0, %1}, %2;" : "=h"(a2), "=h"(a3) : "r"(a23));
+}
+
+static __device__ __forceinline__ int sm52_mmq_xmad4(
+        const int16_t a0, const int16_t a1, const int16_t a2, const int16_t a3,
+        const int16_t b0, const int16_t b1, const int16_t b2, const int16_t b3,
+        int c) {
+    asm("mad.wide.s16 %0, %1, %2, %0;" : "+r"(c) : "h"(a0), "h"(b0));
+    asm("mad.wide.s16 %0, %1, %2, %0;" : "+r"(c) : "h"(a1), "h"(b1));
+    asm("mad.wide.s16 %0, %1, %2, %0;" : "+r"(c) : "h"(a2), "h"(b2));
+    asm("mad.wide.s16 %0, %1, %2, %0;" : "+r"(c) : "h"(a3), "h"(b3));
+    return c;
+}
+#endif
+
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q4_0_q8_1_dp4a(
         const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
@@ -915,6 +946,77 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     const int   * y_qs = (const int   *) y + 4;
     const half2 * y_ds = (const half2 *) y;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 500 && __CUDA_ARCH__ < GGML_CUDA_CC_DP4A
+    constexpr int NI = I / warp_size;
+    constexpr int NJ = J / nwarps;
+    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR4_K*VDR_Q4_K_Q8_1_MMQ) {
+        const int k0 = k00 + k01;
+        float sumf_d[NJ][NI];
+        float sumf_m[NJ][NI];
+#pragma unroll
+        for (int jj = 0; jj < NJ; ++jj) {
+#pragma unroll
+            for (int ii = 0; ii < NI; ++ii) {
+                sumf_d[jj][ii] = 0.0f;
+                sumf_m[jj][ii] = 0.0f;
+            }
+        }
+#pragma unroll
+        for (int sub = 0; sub < QR4_K*VDR_Q4_K_Q8_1_MMQ/QI8_1; ++sub) {
+            int sumi[NJ][NI];
+#pragma unroll
+            for (int jj = 0; jj < NJ; ++jj) {
+#pragma unroll
+                for (int ii = 0; ii < NI; ++ii) {
+                    sumi[jj][ii] = 0;
+                }
+            }
+#pragma unroll
+            for (int k = 0; k < QI8_1; ++k) {
+                int16_t va0[NI], va1[NI], va2[NI], va3[NI];
+#pragma unroll
+                for (int ii = 0; ii < NI; ++ii) {
+                    const int i = ii * warp_size + threadIdx.x;
+                    const int vraw = x_qs[i*(MMQ_TILE_NE_K + 1) + k0/2 + k];
+                    const int v = (sub == 0) ? (vraw & 0x0F0F0F0F) : ((vraw >> 4) & 0x0F0F0F0F);
+                    sm52_mmq_unpack_u8x4(v, va0[ii], va1[ii], va2[ii], va3[ii]);
+                }
+#pragma unroll
+                for (int jj = 0; jj < NJ; ++jj) {
+                    const int j = jj * nwarps + threadIdx.y;
+                    const int u = y_qs[j*MMQ_TILE_Y_K + k01 + sub*QI8_1 + k];
+                    int16_t ub0, ub1, ub2, ub3;
+                    sm52_mmq_unpack_s8x4(u, ub0, ub1, ub2, ub3);
+#pragma unroll
+                    for (int ii = 0; ii < NI; ++ii) {
+                        sumi[jj][ii] = sm52_mmq_xmad4(va0[ii], va1[ii], va2[ii], va3[ii], ub0, ub1, ub2, ub3, sumi[jj][ii]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int jj = 0; jj < NJ; ++jj) {
+                const int j = jj * nwarps + threadIdx.y;
+                const float2 ds8f = __half22float2(y_ds[j*MMQ_TILE_Y_K + k01/QI8_1 + sub]);
+#pragma unroll
+                for (int ii = 0; ii < NI; ++ii) {
+                    const int i = ii * warp_size + threadIdx.x;
+                    const uint8_t * sc = (const uint8_t *) &x_sc[i * (MMQ_TILE_NE_K/8) + i/8 + k0/32] + 2*(k01/16);
+                    sumf_d[jj][ii] += ds8f.x * (sc[sub] * sumi[jj][ii]);
+                    sumf_m[jj][ii] += ds8f.y * sc[8 + sub];
+                }
+            }
+        }
+#pragma unroll
+        for (int ii = 0; ii < NI; ++ii) {
+            const int i = ii * warp_size + threadIdx.x;
+            const float2 dm4f = __half22float2(x_dm[i]);
+#pragma unroll
+            for (int jj = 0; jj < NJ; ++jj) {
+                sum[jj*NI + ii] += dm4f.x * sumf_d[jj][ii] - dm4f.y * sumf_m[jj][ii];
+            }
+        }
+    }
+#else
 // #pragma unroll
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR4_K*VDR_Q4_K_Q8_1_MMQ) {
         const int k0 = k00 + k01;
@@ -935,6 +1037,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             }
         }
     }
+#endif
 }
 
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q5_K_q8_1_dp4a(
@@ -950,6 +1053,76 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     const int   * y_qs = (const int   *) y + 4;
     const half2 * y_ds = (const half2 *) y;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 500 && __CUDA_ARCH__ < GGML_CUDA_CC_DP4A
+    constexpr int NI = I / warp_size;
+    constexpr int NJ = J / nwarps;
+    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR5_K*VDR_Q5_K_Q8_1_MMQ) {
+        const int k0 = k00 + k01;
+        float sumf_d[NJ][NI];
+        float sumf_m[NJ][NI];
+#pragma unroll
+        for (int jj = 0; jj < NJ; ++jj) {
+#pragma unroll
+            for (int ii = 0; ii < NI; ++ii) {
+                sumf_d[jj][ii] = 0.0f;
+                sumf_m[jj][ii] = 0.0f;
+            }
+        }
+#pragma unroll
+        for (int sub = 0; sub < QR5_K*VDR_Q5_K_Q8_1_MMQ/QI8_1; ++sub) {
+            int sumi[NJ][NI];
+#pragma unroll
+            for (int jj = 0; jj < NJ; ++jj) {
+#pragma unroll
+                for (int ii = 0; ii < NI; ++ii) {
+                    sumi[jj][ii] = 0;
+                }
+            }
+#pragma unroll
+            for (int k = 0; k < QI8_1; ++k) {
+                int16_t va0[NI], va1[NI], va2[NI], va3[NI];
+#pragma unroll
+                for (int ii = 0; ii < NI; ++ii) {
+                    const int i = ii * warp_size + threadIdx.x;
+                    const int v = x_qs[i*(QR5_K*MMQ_TILE_NE_K + 1) + k0 + sub*QI8_1 + k];
+                    sm52_mmq_unpack_s8x4(v, va0[ii], va1[ii], va2[ii], va3[ii]);
+                }
+#pragma unroll
+                for (int jj = 0; jj < NJ; ++jj) {
+                    const int j = jj * nwarps + threadIdx.y;
+                    const int u = y_qs[j*MMQ_TILE_Y_K + k01 + sub*QI8_1 + k];
+                    int16_t ub0, ub1, ub2, ub3;
+                    sm52_mmq_unpack_s8x4(u, ub0, ub1, ub2, ub3);
+#pragma unroll
+                    for (int ii = 0; ii < NI; ++ii) {
+                        sumi[jj][ii] = sm52_mmq_xmad4(va0[ii], va1[ii], va2[ii], va3[ii], ub0, ub1, ub2, ub3, sumi[jj][ii]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int jj = 0; jj < NJ; ++jj) {
+                const int j = jj * nwarps + threadIdx.y;
+                const float2 ds8f = __half22float2(y_ds[j*MMQ_TILE_Y_K + k01/QI8_1 + sub]);
+#pragma unroll
+                for (int ii = 0; ii < NI; ++ii) {
+                    const int i = ii * warp_size + threadIdx.x;
+                    const uint8_t * sc = ((const uint8_t *) &x_sc[i * (MMQ_TILE_NE_K/8) + i/8 + k00/32]) + 2*(k01/16);
+                    sumf_d[jj][ii] += ds8f.x * (sc[sub] * sumi[jj][ii]);
+                    sumf_m[jj][ii] += ds8f.y * sc[8 + sub];
+                }
+            }
+        }
+#pragma unroll
+        for (int ii = 0; ii < NI; ++ii) {
+            const int i = ii * warp_size + threadIdx.x;
+            const float2 dm5f = __half22float2(x_dm[i]);
+#pragma unroll
+            for (int jj = 0; jj < NJ; ++jj) {
+                sum[jj*NI + ii] += dm5f.x * sumf_d[jj][ii] - dm5f.y * sumf_m[jj][ii];
+            }
+        }
+    }
+#else
 // #pragma unroll
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR5_K*VDR_Q5_K_Q8_1_MMQ) {
         const int k0 = k00 + k01;
@@ -970,6 +1143,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             }
         }
     }
+#endif
 }
 
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q6_K_q8_1_dp4a(
@@ -985,6 +1159,98 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     const int   * y_qs = (const int   *) y + 4;
     const float * y_df = (const float *) y;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 500 && __CUDA_ARCH__ < GGML_CUDA_CC_DP4A
+    constexpr int NI = I / warp_size;
+    constexpr int NJ = J / nwarps;
+    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR6_K*VDR_Q6_K_Q8_1_MMQ) {
+        const int k0 = k00 + k01;
+        float sumf_d[NJ][NI];
+#pragma unroll
+        for (int jj = 0; jj < NJ; ++jj) {
+#pragma unroll
+            for (int ii = 0; ii < NI; ++ii) {
+                sumf_d[jj][ii] = 0.0f;
+            }
+        }
+        int sc_packed[NI];
+#pragma unroll
+        for (int ii = 0; ii < NI; ++ii) {
+            const int i = ii * warp_size + threadIdx.x;
+            sc_packed[ii] = get_int_b4((const int8_t *) &x_sc[i * (MMQ_TILE_NE_K/8) + i/8 + k0/16], 0);
+        }
+#pragma unroll
+        for (int sub = 0; sub < VDR_Q6_K_Q8_1_MMQ/4; ++sub) {
+            int sumi_sc[NJ][NI];
+#pragma unroll
+            for (int jj = 0; jj < NJ; ++jj) {
+#pragma unroll
+                for (int ii = 0; ii < NI; ++ii) {
+                    sumi_sc[jj][ii] = 0;
+                }
+            }
+#pragma unroll
+            for (int half_idx = 0; half_idx < 2; ++half_idx) {
+                int sumi[NJ][NI];
+#pragma unroll
+                for (int jj = 0; jj < NJ; ++jj) {
+#pragma unroll
+                    for (int ii = 0; ii < NI; ++ii) {
+                        sumi[jj][ii] = 0;
+                    }
+                }
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int koff = sub*8 + half_idx*4 + k;
+                    int16_t va0[NI], va1[NI], va2[NI], va3[NI];
+#pragma unroll
+                    for (int ii = 0; ii < NI; ++ii) {
+                        const int i = ii * warp_size + threadIdx.x;
+                        const int v = x_qs[i*(QR6_K*MMQ_TILE_NE_K + 1) + k0 + koff];
+                        sm52_mmq_unpack_s8x4(v, va0[ii], va1[ii], va2[ii], va3[ii]);
+                    }
+#pragma unroll
+                    for (int jj = 0; jj < NJ; ++jj) {
+                        const int j = jj * nwarps + threadIdx.y;
+                        const int u = y_qs[j*MMQ_TILE_Y_K + k01 + koff];
+                        int16_t ub0, ub1, ub2, ub3;
+                        sm52_mmq_unpack_s8x4(u, ub0, ub1, ub2, ub3);
+#pragma unroll
+                        for (int ii = 0; ii < NI; ++ii) {
+                            sumi[jj][ii] = sm52_mmq_xmad4(va0[ii], va1[ii], va2[ii], va3[ii], ub0, ub1, ub2, ub3, sumi[jj][ii]);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int ii = 0; ii < NI; ++ii) {
+                    const int8_t * sc_reg = (const int8_t *) &sc_packed[ii];
+                    const int sc_val = sc_reg[sub*2 + half_idx];
+#pragma unroll
+                    for (int jj = 0; jj < NJ; ++jj) {
+                        sumi_sc[jj][ii] += sc_val * sumi[jj][ii];
+                    }
+                }
+            }
+#pragma unroll
+            for (int jj = 0; jj < NJ; ++jj) {
+                const int j = jj * nwarps + threadIdx.y;
+                const float d8 = y_df[j*MMQ_TILE_Y_K + k01/QI8_1 + sub];
+#pragma unroll
+                for (int ii = 0; ii < NI; ++ii) {
+                    sumf_d[jj][ii] += d8 * sumi_sc[jj][ii];
+                }
+            }
+        }
+#pragma unroll
+        for (int ii = 0; ii < NI; ++ii) {
+            const int i = ii * warp_size + threadIdx.x;
+            const float d6 = x_df[i*(MMQ_TILE_NE_K/QI6_K) + i/QI6_K];
+#pragma unroll
+            for (int jj = 0; jj < NJ; ++jj) {
+                sum[jj*NI + ii] += d6 * sumf_d[jj][ii];
+            }
+        }
+    }
+#else
 // #pragma unroll
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR6_K*VDR_Q6_K_Q8_1_MMQ) {
         const int k0 = k00 + k01;
@@ -1005,6 +1271,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             }
         }
     }
+#endif
 }
 
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q6_K_q8_1_mma(

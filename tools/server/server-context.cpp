@@ -380,15 +380,22 @@ struct server_slot {
             return false;
         }
 
+        if (spec) {
+            common_speculative_get_state(spec, id, cur->data.spec);
+        }
+
         SLT_TRC(*this, "prompt cache save took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
 
         return true;
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id);
+        std::vector<uint8_t> spec_data;
+        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, &spec_data);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
+        } else if (spec && !spec_data.empty()) {
+            common_speculative_set_state(spec, id, spec_data);
         }
 
         return res;
@@ -441,6 +448,7 @@ struct server_slot {
     void reset() {
         SLT_DBG(*this, "%s", "\n");
 
+        sampled        = LLAMA_TOKEN_NULL;
         spec_is_replay = false;
 
         last_nl_pos    = 0;
@@ -1393,7 +1401,6 @@ private:
                     return false;
                 }
 
-                params_base.speculative.draft.ctx_tgt = ctx_tgt;
                 params_base.speculative.draft.ctx_dft = ctx_dft;
             }
 
@@ -1524,6 +1531,9 @@ private:
         for (int i = 0; i < params_base.n_parallel; i++) {
             slots.emplace_back();
         }
+
+        // SAM also needs the target vocabulary when no draft context is configured.
+        params_base.speculative.draft.ctx_tgt = ctx_tgt;
 
         // try speculative decoding
         if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
@@ -3829,6 +3839,7 @@ private:
 
                     slot.prompt.clear();
                     slot.prompt.tokens.insert(new_tokens);
+                    common_speculative_on_context_shift(spec.get(), slot.id, new_tokens);
                 }
 
                 slot.truncated = true;
@@ -3908,6 +3919,8 @@ private:
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
+                            /* .sam_allow = */ !slot.audio_stream && slot.inp_embd.empty() &&
+                                              slot.prompt.tokens.size() == slot.spec_prompt.size(),
                         };
 
                         drafting.push_back(&slot);
@@ -3955,6 +3968,8 @@ private:
                     //const int64_t t_start = ggml_time_us();
 
                     ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    ckpt.data_spec.clear();
+                    common_speculative_get_state(spec.get(), slot.id, ckpt.data_spec);
 
                     //const int64_t t_total = ggml_time_us() - t_start;
                     //printf("checkpoint total: %f ms\n", t_total / 1000.0);
@@ -4972,6 +4987,9 @@ private:
                         }
 
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
+                        if (!ckpt.data_spec.empty()) {
+                            common_speculative_set_state(spec.get(), slot.id, ckpt.data_spec);
+                        }
 
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
                         common_sampler_copy(smpl_save.get(), slot.smpl.get());

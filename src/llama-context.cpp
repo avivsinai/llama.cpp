@@ -873,7 +873,7 @@ void llama_context::sched_reserve() {
         n_inputs_pp        = get_gf_res_reserve()->inputs.size();
         n_input_tensors_pp = this->n_input_tensors;
 
-        graph_has_logits = get_gf_res_reserve()->get_logits() != nullptr;
+        graph_has_logits = get_gf_res_reserve()->has_logits();
     }
 
     // reserve with tg (token generation) graph to get the number of splits and nodes
@@ -2464,17 +2464,43 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
         // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
-            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
-            GGML_ASSERT(backend_res != nullptr);
-            GGML_ASSERT(logits.data != nullptr);
+        if (logits.data && res->has_logits() && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+            GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
+            GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
 
             float * logits_out = logits.data + n_outputs_prev*n_vocab;
 
-            if (n_outputs) {
-                GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
-                GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+            if (t_logits) {
+                ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+                GGML_ASSERT(backend_res != nullptr);
+
+                const int64_t n_logits_row = t_logits->ne[0];
+                if (n_logits_row == n_vocab) {
+                    ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                } else {
+                    GGML_ASSERT(n_logits_row > 0 && n_logits_row < n_vocab);
+                    for (int64_t r = 0; r < n_outputs; ++r) {
+                        ggml_backend_tensor_get_async(backend_res, t_logits,
+                                logits_out + r*n_vocab,
+                                r*n_logits_row*sizeof(float),
+                                n_logits_row*sizeof(float));
+                    }
+                }
+            } else {
+                int64_t vocab_end = 0;
+                for (const auto & [shard, vocab_start] : res->t_logits_shards) {
+                    GGML_ASSERT(shard->type == GGML_TYPE_F32 && shard->nb[0] == sizeof(float));
+                    GGML_ASSERT(ggml_is_matrix(shard) && shard->ne[1] == n_outputs);
+                    GGML_ASSERT(vocab_start == vocab_end);
+                    GGML_ASSERT(shard->ne[0] > 0 && shard->ne[0] <= n_vocab - vocab_start);
+                    vocab_end += shard->ne[0];
+
+                    ggml_backend_t backend_shard = ggml_backend_sched_get_tensor_backend(sched.get(), shard);
+                    GGML_ASSERT(backend_shard != nullptr);
+                    ggml_backend_tensor_get_2d_async(backend_shard, shard, logits_out + vocab_start, 0,
+                            shard->ne[0]*sizeof(float), n_outputs, shard->nb[1], n_vocab*sizeof(float));
+                }
+                GGML_ASSERT(vocab_end == n_vocab);
             }
         }
 

@@ -5,6 +5,9 @@
 #include "mmf.cuh"
 #include "convert.cuh"
 
+#include <cstdint>
+#include <cstdlib>
+
 static __device__ __forceinline__ float2 mmvf_load_fp8x2(const ggml_fp8_e4m3_t * x, const int col2) {
 #if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     return ggml_cuda_cast<float2>(reinterpret_cast<const __nv_fp8x2_e4m3 *>(x)[col2]);
@@ -675,6 +678,281 @@ static void mul_mat_vec_f_cuda_switch_ncols_dst(
     }
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static inline bool ggml_cuda_sm52_wpr_f_enabled() {
+    static const bool enabled = []() {
+        const char * v = std::getenv("GGML_CUDA_SM52_WPR_F");
+        if (!v || v[0] == '\0') {
+            return true;
+        }
+        return std::atoi(v) != 0;
+    }();
+    return enabled;
+}
+
+template <int ncols_dst>
+static __global__ void __launch_bounds__(128, 4)
+mul_mat_vec_f32_sm52_wpr_r1(
+        const float * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst,
+        const int ncols, const int nrows,
+        const int64_t stride_row, const int64_t stride_col_y, const int64_t stride_col_dst,
+        const uint3 channel_ratio, const int64_t stride_channel_x, const int64_t stride_channel_y, const int64_t stride_channel_dst,
+        const uint3 sample_ratio, const int64_t stride_sample_x, const int64_t stride_sample_y, const int64_t stride_sample_dst) {
+    const int row  = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= nrows) {
+        return;
+    }
+
+    const int channel_dst = blockIdx.y;
+    const int channel_x   = fastdiv((uint32_t) channel_dst, channel_ratio);
+    const int sample_dst  = blockIdx.z;
+    const int sample_x    = fastdiv((uint32_t) sample_dst, sample_ratio);
+
+    const float4 * __restrict__ x4 = reinterpret_cast<const float4 *>(
+        x + int64_t(sample_x) * stride_sample_x + int64_t(channel_x) * stride_channel_x + int64_t(row) * stride_row);
+    const float4 * __restrict__ y4 = reinterpret_cast<const float4 *>(
+        y + int64_t(sample_dst) * stride_sample_y + int64_t(channel_dst) * stride_channel_y);
+    float * __restrict__ dst_row =
+        dst + int64_t(sample_dst) * stride_sample_dst + int64_t(channel_dst) * stride_channel_dst + row;
+
+    const int     ncols4        = ncols >> 2;
+    const int64_t stride_col_y4 = stride_col_y >> 2;
+
+    float sumf[ncols_dst];
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        sumf[j] = 0.0f;
+    }
+
+    for (int c = lane; c < ncols4; c += 32) {
+        const float4 vx = __ldg(x4 + c);
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            const float4 vy = __ldg(y4 + int64_t(j) * stride_col_y4 + c);
+            sumf[j] = fmaf(vx.x, vy.x, sumf[j]);
+            sumf[j] = fmaf(vx.y, vy.y, sumf[j]);
+            sumf[j] = fmaf(vx.z, vy.z, sumf[j]);
+            sumf[j] = fmaf(vx.w, vy.w, sumf[j]);
+        }
+    }
+
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        const float v = warp_reduce_sum<32, true>(sumf[j]);
+        if (lane == 0) {
+            dst_row[int64_t(j) * stride_col_dst] = v;
+        }
+    }
+}
+
+static __global__ void __launch_bounds__(128, 4)
+mul_mat_vec_bf16_sm52_wpr_r1(
+        const uint16_t * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst,
+        const int ncols, const int nrows,
+        const int64_t stride_row, const int64_t stride_col_y, const int64_t stride_col_dst,
+        const uint3 channel_ratio, const int64_t stride_channel_x, const int64_t stride_channel_y, const int64_t stride_channel_dst,
+        const uint3 sample_ratio, const int64_t stride_sample_x, const int64_t stride_sample_y, const int64_t stride_sample_dst) {
+    GGML_UNUSED_VARS(stride_col_y, stride_col_dst);
+    const int row  = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= nrows) {
+        return;
+    }
+
+    const int channel_dst = blockIdx.y;
+    const int channel_x   = fastdiv((uint32_t) channel_dst, channel_ratio);
+    const int sample_dst  = blockIdx.z;
+    const int sample_x    = fastdiv((uint32_t) sample_dst, sample_ratio);
+
+    const uint4 * __restrict__ x8 = reinterpret_cast<const uint4 *>(
+        x + int64_t(sample_x) * stride_sample_x + int64_t(channel_x) * stride_channel_x + int64_t(row) * stride_row);
+    const float4 * __restrict__ y4 = reinterpret_cast<const float4 *>(
+        y + int64_t(sample_dst) * stride_sample_y + int64_t(channel_dst) * stride_channel_y);
+    float * __restrict__ dst_row =
+        dst + int64_t(sample_dst) * stride_sample_dst + int64_t(channel_dst) * stride_channel_dst + row;
+
+    const int ncols8 = ncols >> 3;
+    float sumf = 0.0f;
+
+    for (int c = lane; c < ncols8; c += 32) {
+        const uint4  u   = __ldg(x8 + c);
+        const float4 vya = __ldg(y4 + (c << 1));
+        const float4 vyb = __ldg(y4 + (c << 1) + 1);
+        sumf = fmaf(__uint_as_float(u.x << 16),          vya.x, sumf);
+        sumf = fmaf(__uint_as_float(u.x & 0xFFFF0000u),  vya.y, sumf);
+        sumf = fmaf(__uint_as_float(u.y << 16),          vya.z, sumf);
+        sumf = fmaf(__uint_as_float(u.y & 0xFFFF0000u),  vya.w, sumf);
+        sumf = fmaf(__uint_as_float(u.z << 16),          vyb.x, sumf);
+        sumf = fmaf(__uint_as_float(u.z & 0xFFFF0000u),  vyb.y, sumf);
+        sumf = fmaf(__uint_as_float(u.w << 16),          vyb.z, sumf);
+        sumf = fmaf(__uint_as_float(u.w & 0xFFFF0000u),  vyb.w, sumf);
+    }
+
+    const float v = warp_reduce_sum<32, true>(sumf);
+    if (lane == 0) {
+        dst_row[0] = v;
+    }
+}
+
+template <int ncols_dst>
+static __global__ void __launch_bounds__(128, 4)
+mul_mat_vec_bf16_sm52_wpr_r2(
+        const uint16_t * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst,
+        const int ncols, const int nrows,
+        const int64_t stride_row, const int64_t stride_col_y, const int64_t stride_col_dst,
+        const uint3 channel_ratio, const int64_t stride_channel_x, const int64_t stride_channel_y, const int64_t stride_channel_dst,
+        const uint3 sample_ratio, const int64_t stride_sample_x, const int64_t stride_sample_y, const int64_t stride_sample_dst) {
+    const int r0   = (blockIdx.x * 4 + (threadIdx.x >> 5)) * 2;
+    const int lane = threadIdx.x & 31;
+    if (r0 >= nrows) {
+        return;
+    }
+    const bool has_r1 = (r0 + 1 < nrows);
+
+    const int channel_dst = blockIdx.y;
+    const int channel_x   = fastdiv((uint32_t) channel_dst, channel_ratio);
+    const int sample_dst  = blockIdx.z;
+    const int sample_x    = fastdiv((uint32_t) sample_dst, sample_ratio);
+
+    const uint16_t * x_base = x + int64_t(sample_x) * stride_sample_x + int64_t(channel_x) * stride_channel_x;
+    const uint2 * __restrict__ x0 = reinterpret_cast<const uint2 *>(x_base + int64_t(r0) * stride_row);
+    const uint2 * __restrict__ x1 = has_r1 ? reinterpret_cast<const uint2 *>(x_base + int64_t(r0 + 1) * stride_row) : x0;
+    const float4 * __restrict__ y4 = reinterpret_cast<const float4 *>(
+        y + int64_t(sample_dst) * stride_sample_y + int64_t(channel_dst) * stride_channel_y);
+    float * __restrict__ dst_row =
+        dst + int64_t(sample_dst) * stride_sample_dst + int64_t(channel_dst) * stride_channel_dst + r0;
+
+    const int     ncols4        = ncols >> 2;
+    const int64_t stride_col_y4 = stride_col_y >> 2;
+
+    float s0[ncols_dst];
+    float s1[ncols_dst];
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        s0[j] = 0.0f;
+        s1[j] = 0.0f;
+    }
+
+    for (int c = lane; c < ncols4; c += 32) {
+        const uint2 u0 = __ldg(x0 + c);
+        const uint2 u1 = has_r1 ? __ldg(x1 + c) : make_uint2(0, 0);
+        const float a0 = __uint_as_float(u0.x << 16);
+        const float a1 = __uint_as_float(u0.x & 0xFFFF0000u);
+        const float a2 = __uint_as_float(u0.y << 16);
+        const float a3 = __uint_as_float(u0.y & 0xFFFF0000u);
+        const float b0 = __uint_as_float(u1.x << 16);
+        const float b1 = __uint_as_float(u1.x & 0xFFFF0000u);
+        const float b2 = __uint_as_float(u1.y << 16);
+        const float b3 = __uint_as_float(u1.y & 0xFFFF0000u);
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            const float4 vy = __ldg(y4 + int64_t(j) * stride_col_y4 + c);
+            s0[j] = fmaf(a0, vy.x, s0[j]);
+            s0[j] = fmaf(a1, vy.y, s0[j]);
+            s0[j] = fmaf(a2, vy.z, s0[j]);
+            s0[j] = fmaf(a3, vy.w, s0[j]);
+            if (has_r1) {
+                s1[j] = fmaf(b0, vy.x, s1[j]);
+                s1[j] = fmaf(b1, vy.y, s1[j]);
+                s1[j] = fmaf(b2, vy.z, s1[j]);
+                s1[j] = fmaf(b3, vy.w, s1[j]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        const float v0 = warp_reduce_sum<32, true>(s0[j]);
+        const float v1 = has_r1 ? warp_reduce_sum<32, true>(s1[j]) : 0.0f;
+        if (lane == 0) {
+            dst_row[int64_t(j) * stride_col_dst] = v0;
+            if (has_r1) {
+                dst_row[int64_t(j) * stride_col_dst + 1] = v1;
+            }
+        }
+    }
+}
+
+template <typename T>
+static bool launch_mul_mat_vec_f_sm52_wpr(
+        const T * x, const float * y, float * dst,
+        const int64_t ncols, const int64_t nrows, const int64_t ncols_dst,
+        const int64_t stride_row, const int64_t stride_col_y, const int64_t stride_col_dst,
+        const int64_t nchannels_x, const int64_t nchannels_dst,
+        const int64_t stride_channel_x, const int64_t stride_channel_y, const int64_t stride_channel_dst,
+        const int64_t nsamples_x, const int64_t nsamples_dst,
+        const int64_t stride_sample_x, const int64_t stride_sample_y, const int64_t stride_sample_dst,
+        cudaStream_t stream) {
+    if (nchannels_x <= 0 || nsamples_x <= 0 ||
+        nchannels_dst % nchannels_x != 0 || nsamples_dst % nsamples_x != 0 ||
+        nchannels_dst > 65535 || nsamples_dst > 65535) {
+        return false;
+    }
+    if (stride_col_y % 4 != 0 || ((uintptr_t) y & 15) != 0 ||
+        (nchannels_dst > 1 && stride_channel_y % 4 != 0) ||
+        (nsamples_dst > 1 && stride_sample_y % 4 != 0)) {
+        return false;
+    }
+
+    const uint3 channel_ratio_fd = init_fastdiv_values(nchannels_dst / nchannels_x);
+    const uint3 sample_ratio_fd  = init_fastdiv_values(nsamples_dst / nsamples_x);
+    const dim3  block_dims(128, 1, 1);
+
+    if constexpr (std::is_same_v<T, float>) {
+        if (ncols < 128 || ncols % 4 != 0 || stride_row % 4 != 0 || ((uintptr_t) x & 15) != 0 ||
+            (nchannels_dst > 1 && stride_channel_x % 4 != 0) ||
+            (nsamples_dst > 1 && stride_sample_x % 4 != 0)) {
+            return false;
+        }
+        const dim3 block_nums((nrows + 3) / 4, nchannels_dst, nsamples_dst);
+        switch (ncols_dst) {
+            case 1: mul_mat_vec_f32_sm52_wpr_r1<1><<<block_nums, block_dims, 0, stream>>>(x, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst); return true;
+            case 2: mul_mat_vec_f32_sm52_wpr_r1<2><<<block_nums, block_dims, 0, stream>>>(x, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst); return true;
+            case 3: mul_mat_vec_f32_sm52_wpr_r1<3><<<block_nums, block_dims, 0, stream>>>(x, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst); return true;
+            case 4: mul_mat_vec_f32_sm52_wpr_r1<4><<<block_nums, block_dims, 0, stream>>>(x, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst); return true;
+            case 5: mul_mat_vec_f32_sm52_wpr_r1<5><<<block_nums, block_dims, 0, stream>>>(x, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst); return true;
+            case 6: mul_mat_vec_f32_sm52_wpr_r1<6><<<block_nums, block_dims, 0, stream>>>(x, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst); return true;
+            case 7: mul_mat_vec_f32_sm52_wpr_r1<7><<<block_nums, block_dims, 0, stream>>>(x, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst); return true;
+            case 8: mul_mat_vec_f32_sm52_wpr_r1<8><<<block_nums, block_dims, 0, stream>>>(x, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst); return true;
+            default: return false;
+        }
+    } else if constexpr (std::is_same_v<T, nv_bfloat16>) {
+        const uint16_t * x_u16 = reinterpret_cast<const uint16_t *>(x);
+        if (ncols_dst == 1) {
+            if (ncols < 256 || ncols % 8 != 0 || stride_row % 8 != 0 || ((uintptr_t) x_u16 & 15) != 0 ||
+                (nchannels_dst > 1 && stride_channel_x % 8 != 0) ||
+                (nsamples_dst > 1 && stride_sample_x % 8 != 0)) {
+                return false;
+            }
+            const dim3 block_nums((nrows + 3) / 4, nchannels_dst, nsamples_dst);
+            mul_mat_vec_bf16_sm52_wpr_r1<<<block_nums, block_dims, 0, stream>>>(
+                x_u16, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst,
+                channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst);
+            return true;
+        }
+        if (ncols < 128 || ncols % 4 != 0 || stride_row % 4 != 0 || ((uintptr_t) x_u16 & 7) != 0 ||
+            (nchannels_dst > 1 && stride_channel_x % 4 != 0) ||
+            (nsamples_dst > 1 && stride_sample_x % 4 != 0)) {
+            return false;
+        }
+        const dim3 block_nums((nrows + 7) / 8, nchannels_dst, nsamples_dst);
+        switch (ncols_dst) {
+            case 2: mul_mat_vec_bf16_sm52_wpr_r2<2><<<block_nums, block_dims, 0, stream>>>(x_u16, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst); return true;
+            case 3: mul_mat_vec_bf16_sm52_wpr_r2<3><<<block_nums, block_dims, 0, stream>>>(x_u16, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst); return true;
+            case 4: mul_mat_vec_bf16_sm52_wpr_r2<4><<<block_nums, block_dims, 0, stream>>>(x_u16, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst); return true;
+            case 5: mul_mat_vec_bf16_sm52_wpr_r2<5><<<block_nums, block_dims, 0, stream>>>(x_u16, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst); return true;
+            case 6: mul_mat_vec_bf16_sm52_wpr_r2<6><<<block_nums, block_dims, 0, stream>>>(x_u16, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst); return true;
+            case 7: mul_mat_vec_bf16_sm52_wpr_r2<7><<<block_nums, block_dims, 0, stream>>>(x_u16, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst); return true;
+            case 8: mul_mat_vec_bf16_sm52_wpr_r2<8><<<block_nums, block_dims, 0, stream>>>(x_u16, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst); return true;
+            default: return false;
+        }
+    }
+    return false;
+}
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
 template<typename T, typename T_y>
 static void mul_mat_vec_f_cuda(
         const T * x, const T_y * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
@@ -684,6 +962,26 @@ static void mul_mat_vec_f_cuda(
         const int64_t stride_channel_x, const int64_t stride_channel_y, const int64_t stride_channel_dst, const int64_t nsamples_x,
         const int64_t nsamples_dst, const int64_t stride_sample_x, const int64_t stride_sample_y, const int64_t stride_sample_dst,
         const int64_t ids_stride, enum ggml_prec prec, cudaStream_t stream) {
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr ((std::is_same_v<T, float> || std::is_same_v<T, nv_bfloat16>) && std::is_same_v<T_y, float>) {
+        const int device = ggml_cuda_get_device();
+        const int cc = ggml_cuda_info().devices[device].cc;
+        const int warp_size = ggml_cuda_info().devices[device].warp_size;
+        const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
+                                fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+        if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 500 && cc < GGML_CUDA_CC_PASCAL && warp_size == 32 &&
+            ids == nullptr && !has_fusion && ncols_dst >= 1 && ncols_dst <= 8 && nrows >= 32 &&
+            ggml_cuda_sm52_wpr_f_enabled()) {
+            if (launch_mul_mat_vec_f_sm52_wpr<T>(
+                    x, y, dst, ncols, nrows, ncols_dst, stride_row, stride_col_y, stride_col_dst,
+                    nchannels_x, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                    nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, stream)) {
+                return;
+            }
+        }
+    }
+#endif
 
     if constexpr(std::is_same_v<T, half>) {
         if (prec == GGML_PREC_UNDEFINED) {
@@ -941,6 +1239,11 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
                 if (cc >= GGML_CUDA_CC_TURING) {
                     return ne11 <= 4;
                 }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                if (cc >= 500 && cc < GGML_CUDA_CC_PASCAL && ggml_cuda_sm52_wpr_f_enabled()) {
+                    return ne11 <= MMVF_MAX_BATCH_SIZE;
+                }
+#endif
                 return ne11 <= 3;
             } else if (GGML_CUDA_CC_IS_AMD(cc)) {
                 if (fp32_mma_hardware_available(cc)) {

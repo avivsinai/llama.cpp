@@ -1017,6 +1017,7 @@ public:
 
     ggml_tensor * get_inp_tokens()  const { return t_inp_tokens; }
     ggml_tensor * get_logits()      const { return t_logits; }
+    bool          has_logits()      const { return t_logits != nullptr || !t_logits_shards.empty(); }
     ggml_tensor * get_embd()        const { return t_embd; }
     ggml_tensor * get_embd_pooled() const { return t_embd_pooled; }
     ggml_tensor * get_embd_span()   const { return t_embd_span; }
@@ -1063,6 +1064,9 @@ public:
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+
+    // [n_vocab_shard, n_outputs] tensors with their vocabulary offsets, in vocabulary order
+    std::vector<std::pair<ggml_tensor *, int64_t>> t_logits_shards;
 
     std::vector<ggml_tensor *> t_layer_inp;
 
