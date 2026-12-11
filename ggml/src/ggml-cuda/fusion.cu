@@ -24,6 +24,61 @@
 #include <cstring>
 #include <initializer_list>
 
+static __global__ void k_shexp_gate_sigmoid_mul_add_f32(
+        const float * __restrict__ w_gate,
+        const float * cur,
+        const float * moe_out,
+        const float * shexp,
+        float * dst,
+        const int ne0_f4) {
+    const int tid = threadIdx.x;
+    const int col = blockIdx.x;
+    const int ne0_f2 = ne0_f4 * 2;
+    const float2 * wg2 = (const float2 *) w_gate;
+    const float2 * c2  = ((const float2 *) cur) + (size_t) col * ne0_f2;
+
+    float sum = 0.0f;
+    for (int col2 = tid; col2 < ne0_f2; col2 += 256) {
+        const float2 tmpx = wg2[col2];
+        const float2 tmpy = c2[col2];
+        ggml_cuda_mad(sum, tmpx.x, tmpy.x);
+        ggml_cuda_mad(sum, tmpx.y, tmpy.y);
+    }
+    sum = warp_reduce_sum<32, true>(sum);
+
+    __shared__ float buf_iw[32];
+    if (tid < 32) {
+        buf_iw[tid] = 0.0f;
+    }
+    __syncthreads();
+    if ((tid & 31) == 0) {
+        buf_iw[tid >> 5] = sum;
+    }
+    __syncthreads();
+    if (tid < 32) {
+        float total = (gridDim.x == 1) ? warp_reduce_sum<32, true>(buf_iw[tid]) : warp_reduce_sum<32, false>(buf_iw[tid]);
+        if (tid == 0) {
+            buf_iw[0] = 1.0f / (1.0f + expf(-total));
+        }
+    }
+    __syncthreads();
+    const float g = buf_iw[0];
+
+    const size_t row_off = (size_t) col * ne0_f4;
+    const float4 * m4 = ((const float4 *) moe_out) + row_off;
+    const float4 * s4 = ((const float4 *) shexp)   + row_off;
+    float4 *       d4 = ((float4 *) dst)           + row_off;
+    for (int idx = tid; idx < ne0_f4; idx += 256) {
+        const float4 y = m4[idx];
+        const float4 x = s4[idx];
+        d4[idx] = make_float4(
+            __fadd_rn(y.x, __fmul_rn(x.x, g)),
+            __fadd_rn(y.y, __fmul_rn(x.y, g)),
+            __fadd_rn(y.z, __fmul_rn(x.z, g)),
+            __fadd_rn(y.w, __fmul_rn(x.w, g)));
+    }
+}
+
 static __global__ void k_shexp_sigmoid_mul_add_f32(
         const float * moe_out,
         const float * shexp,
@@ -3212,6 +3267,68 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 2;
     }
 
+    // Fused shared-expert gate dot + epilogue: moe_out + ffn_shexp * sigmoid(dot(ffn_gate_inp_shexp, cur))
+    // ({MUL_MAT(ne0=1), UNARY(SIGMOID), MUL, ADD})
+    if (node->op == GGML_OP_MUL_MAT && node->type == GGML_TYPE_F32 &&
+        node->ne[0] == 1 && node->ne[2] == 1 && node->ne[3] == 1) {
+        static const bool sm52_shexp_gate = []() {
+            const char * v = std::getenv("GGML_CUDA_SM52_SHEXP_GATE_FUSE");
+            return (!v || v[0] == '\0') ? true : (std::atoi(v) != 0);
+        }();
+        if (sm52_shexp_gate && i + 4 <= cgraph->n_nodes) {
+            static constexpr ggml_op ops4[4] = { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+            const int out_idx = i + 3;
+            const ggml_tensor * w_gate = node->src[0];
+            const ggml_tensor * cur    = node->src[1];
+            const ggml_tensor * sig_n  = cgraph->nodes[i + 1];
+            const ggml_tensor * mul_n  = cgraph->nodes[i + 2];
+            ggml_tensor *       add_n  = cgraph->nodes[i + 3];
+            if (w_gate && cur &&
+                sig_n->op == GGML_OP_UNARY && ggml_get_unary_op(sig_n) == GGML_UNARY_OP_SIGMOID &&
+                sig_n->src[0] == node &&
+                ggml_can_fuse_subgraph(cgraph, i, 4, ops4, &out_idx, 1)) {
+                const ggml_tensor * shexp   = (mul_n->src[0] == sig_n) ? mul_n->src[1] : (mul_n->src[1] == sig_n ? mul_n->src[0] : nullptr);
+                const ggml_tensor * moe_out = (add_n->src[0] == mul_n) ? add_n->src[1] : (add_n->src[1] == mul_n ? add_n->src[0] : nullptr);
+                if (shexp && moe_out &&
+                    w_gate->type == GGML_TYPE_F32 && cur->type == GGML_TYPE_F32 &&
+                    shexp->type == GGML_TYPE_F32 && moe_out->type == GGML_TYPE_F32 && add_n->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(w_gate) && ggml_is_contiguous(cur) &&
+                    ggml_is_contiguous(shexp) && ggml_is_contiguous(moe_out) && ggml_is_contiguous(add_n) &&
+                    w_gate->ne[1] == 1 && w_gate->ne[2] == 1 && w_gate->ne[3] == 1 &&
+                    cur->ne[0] == w_gate->ne[0] && cur->ne[1] == node->ne[1] && cur->ne[2] == 1 && cur->ne[3] == 1 &&
+                    ggml_are_same_shape(shexp, cur) && ggml_are_same_shape(shexp, moe_out) && ggml_are_same_shape(shexp, add_n) &&
+                    (shexp->ne[0] % 4) == 0 && shexp->ne[0] > 0 && shexp->ne[1] > 0 && shexp->ne[1] <= 8) {
+                    const uintptr_t d0 = (uintptr_t) add_n->data;
+                    const uintptr_t d1 = d0 + ggml_nbytes(add_n);
+                    const uintptr_t w0 = (uintptr_t) w_gate->data;
+                    const uintptr_t w1 = w0 + ggml_nbytes(w_gate);
+                    const uintptr_t c0 = (uintptr_t) cur->data;
+                    const uintptr_t c1 = c0 + ggml_nbytes(cur);
+                    const uintptr_t s0 = (uintptr_t) shexp->data;
+                    const uintptr_t s1 = s0 + ggml_nbytes(shexp);
+                    const uintptr_t m0 = (uintptr_t) moe_out->data;
+                    const uintptr_t m1 = m0 + ggml_nbytes(moe_out);
+                    const bool wg_ok    = (d1 <= w0 || w1 <= d0);
+                    const bool cur_ok   = (d0 == c0 || d1 <= c0 || c1 <= d0);
+                    const bool shexp_ok = (d0 == s0 || d1 <= s0 || s1 <= d0);
+                    const bool moe_ok   = (d0 == m0 || d1 <= m0 || m1 <= d0);
+                    const bool align_ok = ((d0 | w0 | c0 | s0 | m0) & 15u) == 0u;
+                    if (wg_ok && cur_ok && shexp_ok && moe_ok && align_ok) {
+                        const int ne0_f4 = (int) (shexp->ne[0] / 4);
+                        k_shexp_gate_sigmoid_mul_add_f32<<<(unsigned) shexp->ne[1], 256, 0, cuda_ctx->stream()>>>(
+                            (const float *) w_gate->data,
+                            (const float *) cur->data,
+                            (const float *) moe_out->data,
+                            (const float *) shexp->data,
+                            (float *) add_n->data,
+                            ne0_f4);
+                        return 3;
+                    }
+                }
+            }
+        }
+    }
+
     // Fused shared-expert epilogue: moe_out + ffn_shexp * sigmoid(shared_gate) ({UNARY(SIGMOID), MUL, ADD})
     if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID &&
         node->type == GGML_TYPE_F32 && node->ne[0] == 1 && node->ne[2] == 1 && node->ne[3] == 1) {
@@ -3431,6 +3548,19 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (i + 3 < cgraph->n_nodes &&
+            cgraph->nodes[i]->op == GGML_OP_MUL_MAT && cgraph->nodes[i]->type == GGML_TYPE_F32 &&
+            cgraph->nodes[i]->ne[0] == 1 && cgraph->nodes[i]->ne[1] <= 8 && cgraph->nodes[i]->ne[2] == 1 && cgraph->nodes[i]->ne[3] == 1 &&
+            cgraph->nodes[i + 1]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i + 1]) == GGML_UNARY_OP_SIGMOID &&
+            cgraph->nodes[i + 1]->src[0] == cgraph->nodes[i]) {
+            static constexpr ggml_op ops4[4] = { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+            const int out_idx = i + 3;
+            if (ggml_can_fuse_subgraph(cgraph, i, 4, ops4, &out_idx, 1)) {
+                add_alloc_deps(i, i + 3);
+                i += 3;
+                continue;
+            }
+        }
         if (i + 2 < cgraph->n_nodes &&
             cgraph->nodes[i]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i]) == GGML_UNARY_OP_SIGMOID &&
             cgraph->nodes[i]->ne[0] == 1 && cgraph->nodes[i]->ne[2] == 1 && cgraph->nodes[i]->ne[3] == 1) {
