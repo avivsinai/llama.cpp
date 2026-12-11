@@ -4436,11 +4436,15 @@ void ggml_cuda_mul_mat_vec_q(
                 ggml_cuda_pool_alloc<uint32_t> sorted_slots_pool(ctx.pool());
                 uint32_t * sorted_slots_d = nullptr;
                 bool reuse_sort = false;
-                if (ctx.curr_stream_no == 0) {
-                    sm52_moe_sort_cache & sort_cache = get_sm52_moe_sort_cache(ctx.device);
-                    sorted_slots_d = sort_cache.ensure();
+                ggml_cuda_q8_1_cache * sort_cache =
+                    (ctx.curr_stream_no == 0 && ggml_cuda_q8_1_cache::enabled())
+                        ? ggml_cuda_get_q8_1_cache(&ctx)
+                        : nullptr;
+                uint32_t * ctx_slots_d = sort_cache ? sort_cache->ensure_moe_sort(ctx.device, stream) : nullptr;
+                if (ctx_slots_d != nullptr) {
+                    sorted_slots_d = ctx_slots_d;
                     if (nchannels_y > 1 && !has_f) {
-                        reuse_sort = sort_cache.consume_for_down(ids, stream, ncols_dst, nchannels_dst, ids_stride);
+                        reuse_sort = sort_cache->consume_moe_sort(ids, stream, ncols_dst, nchannels_dst, ids_stride);
                     }
                     if (!reuse_sort) {
                         const ggml_cuda_kernel_launch_params lp_sort(dim3(1, 1, 1), dim3(32, 1, 1), 0, stream);
@@ -4448,12 +4452,15 @@ void ggml_cuda_mul_mat_vec_q(
                             ids_d, (uint32_t) ncols_dst, (uint32_t) nchannels_dst, (uint32_t) ids_stride,
                             sorted_slots_d);
                         if (nchannels_y == 1) {
-                            sort_cache.record(ids, stream, ncols_dst, nchannels_dst, ids_stride);
+                            sort_cache->record_moe_sort(ids, stream, ncols_dst, nchannels_dst, ids_stride);
                         } else {
-                            sort_cache.clear();
+                            sort_cache->clear_moe_sort();
                         }
                     }
                 } else {
+                    if (sort_cache) {
+                        sort_cache->clear_moe_sort();
+                    }
                     sorted_slots_pool.alloc(SM52_MOE_SORT_MAX_SLOTS);
                     sorted_slots_d = sorted_slots_pool.get();
                     const ggml_cuda_kernel_launch_params lp_sort(dim3(1, 1, 1), dim3(32, 1, 1), 0, stream);

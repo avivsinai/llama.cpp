@@ -45,6 +45,19 @@ struct ggml_cuda_q8_1_cache {
     uint64_t misses       = 0;
     uint64_t rms_fills    = 0;
 
+    // Context-owned intra-graph MoE bitonic-sort slot cache (cleared on graph boundary,
+    // concurrent streams, or any write overlapping ids->data; bypassed during CUDA graph capture).
+    static constexpr int MOE_SORT_MAX_SLOTS = 64;
+    uint32_t *          moe_sort_buf        = nullptr;
+    const ggml_tensor * moe_sort_ids        = nullptr;
+    const void *        moe_sort_ids_data   = nullptr;
+    size_t              moe_sort_ids_nbytes = 0;
+    cudaStream_t        moe_sort_stream     = nullptr;
+    int64_t             moe_sort_ncols      = 0;
+    int64_t             moe_sort_nch        = 0;
+    int64_t             moe_sort_stride     = 0;
+    bool                moe_sort_valid      = false;
+
     static bool enabled() {
         static const bool val = []() {
             const char * env = std::getenv("GGML_CUDA_Q8_1_CACHE");
@@ -77,6 +90,14 @@ struct ggml_cuda_q8_1_cache {
             }
             slots[i].valid = false;
         }
+        if (moe_sort_buf != nullptr) {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaFree(moe_sort_buf));
+            moe_sort_buf = nullptr;
+        }
+        moe_sort_valid = false;
+        moe_sort_ids = nullptr;
+        moe_sort_ids_data = nullptr;
         buf = nullptr;
     }
 
@@ -84,6 +105,9 @@ struct ggml_cuda_q8_1_cache {
         for (int i = 0; i < NUM_SLOTS; ++i) {
             slots[i].valid = false;
         }
+        moe_sort_valid = false;
+        moe_sort_ids = nullptr;
+        moe_sort_ids_data = nullptr;
         buf = nullptr;
     }
 
@@ -102,6 +126,15 @@ struct ggml_cuda_q8_1_cache {
             const uintptr_t a1 = a0 + slots[i].src_nbytes;
             if (a0 < b1 && b0 < a1) {
                 slots[i].valid = false;
+            }
+        }
+        if (moe_sort_valid) {
+            const uintptr_t m0 = (uintptr_t) moe_sort_ids_data;
+            const uintptr_t m1 = m0 + moe_sort_ids_nbytes;
+            if (m0 < b1 && b0 < m1) {
+                moe_sort_valid = false;
+                moe_sort_ids = nullptr;
+                moe_sort_ids_data = nullptr;
             }
         }
     }
@@ -244,6 +277,53 @@ struct ggml_cuda_q8_1_cache {
         s.lru          = ++lru_clock;
         s.valid        = true;
         buf            = s.buf;
+    }
+
+    uint32_t * ensure_moe_sort(int device, cudaStream_t stream) {
+        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &status) == cudaSuccess && status != cudaStreamCaptureStatusNone) {
+            return nullptr;
+        }
+        if (moe_sort_buf == nullptr) {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaMalloc(&moe_sort_buf, MOE_SORT_MAX_SLOTS * sizeof(uint32_t)));
+        }
+        return moe_sort_buf;
+    }
+
+    bool consume_moe_sort(const ggml_tensor * ids, cudaStream_t stream,
+                          int64_t ncols_dst, int64_t nchannels_dst, int64_t ids_stride) {
+        const bool hit = moe_sort_valid &&
+                         moe_sort_buf != nullptr &&
+                         ids != nullptr &&
+                         ids == moe_sort_ids &&
+                         ids->data == moe_sort_ids_data &&
+                         stream == moe_sort_stream &&
+                         ncols_dst == moe_sort_ncols &&
+                         nchannels_dst == moe_sort_nch &&
+                         ids_stride == moe_sort_stride;
+        moe_sort_valid = false;
+        moe_sort_ids = nullptr;
+        moe_sort_ids_data = nullptr;
+        return hit;
+    }
+
+    void record_moe_sort(const ggml_tensor * ids, cudaStream_t stream,
+                         int64_t ncols_dst, int64_t nchannels_dst, int64_t ids_stride) {
+        moe_sort_ids        = ids;
+        moe_sort_ids_data   = ids ? ids->data : nullptr;
+        moe_sort_ids_nbytes = ids ? ggml_nbytes(ids) : 0;
+        moe_sort_stream     = stream;
+        moe_sort_ncols      = ncols_dst;
+        moe_sort_nch        = nchannels_dst;
+        moe_sort_stride     = ids_stride;
+        moe_sort_valid      = (ids != nullptr && ids->data != nullptr && moe_sort_buf != nullptr);
+    }
+
+    void clear_moe_sort() {
+        moe_sort_valid = false;
+        moe_sort_ids = nullptr;
+        moe_sort_ids_data = nullptr;
     }
 };
 
