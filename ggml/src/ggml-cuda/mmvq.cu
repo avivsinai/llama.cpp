@@ -1970,6 +1970,127 @@ static __global__ void mul_mat_vec_q6_k_sm52_planar(
     }
 }
 
+// Per-row planar Q6_K Maxwell batched kernel (n=5..8): flips (j, i) inner loop so Q8_1 activations
+// and their PRMT int16x2 unpacks are reused across c_rows_per_warp rows while weight PRMT unpacks
+// are reused across c_ncols_dst columns (0-ULP bit-exact with mul_mat_vec_q6_k_sm52_planar).
+template <int c_ncols_dst, int c_nwarps, int c_rows_per_warp>
+__launch_bounds__(c_nwarps * 32, 2)
+static __global__ void mul_mat_vec_q6_k_sm52_planar_batch(
+        const void * __restrict__ vx, const void * __restrict__ vy,
+        float * __restrict__ dst,
+        const uint32_t ncols_x, const uint32_t nrows_x,
+        const uint32_t stride_col_y, const uint32_t stride_col_dst,
+        const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
+        const uint32_t stride_sample_y, const uint32_t stride_sample_dst) {
+    const uint32_t row0 = (blockIdx.x * c_nwarps + threadIdx.y) * c_rows_per_warp;
+    if (row0 >= nrows_x) {
+        return;
+    }
+    const int nb = ncols_x / QK_K;
+    const size_t row_bytes = (size_t) nb * sizeof(block_q6_K);
+    const int kbx0    = threadIdx.x >> 4;        // 0 or 1 (2 blocks/iter)
+    const int lane16  = threadIdx.x & 15;        // 0..15
+    const int kqs     = lane16 << 1;             // 0, 2, ..., 30
+    const int half128 = kqs >> 4;
+    const int rem16   = kqs & 15;
+    const int bq8_offset   = 4 * half128 + (rem16 >> 3);
+    const int scale_offset = 8 * half128 + (rem16 >> 2);
+    const int vh_shift     = 2 * (rem16 >> 3);
+    const int qh_u2_idx    = 4 * half128 + ((rem16 & 7) >> 1);
+    const int iqs8         = kqs & 7;
+
+    const int qh_off = nb * 128;
+    const int sc_off = nb * 192;
+    const int d_off  = nb * 208;
+
+    const uint8_t * x_base = ((const uint8_t *) vx) + (size_t) row0 * row_bytes;
+    const block_q8_1 * y_base = ((const block_q8_1 *) vy)
+        + (size_t) blockIdx.z * stride_sample_y + (size_t) blockIdx.y * stride_channel_y;
+
+    float tmp[c_ncols_dst][c_rows_per_warp] = {{0.0f}};
+    const bool full_rows = (row0 + c_rows_per_warp <= nrows_x);
+
+    for (int kbx = kbx0; kbx < nb; kbx += 2) {
+        const int kby = kbx * 8;
+        int q00[c_rows_per_warp], q01[c_rows_per_warp], q10[c_rows_per_warp], q11[c_rows_per_warp];
+        int sc0[c_rows_per_warp], sc1[c_rows_per_warp];
+        float d[c_rows_per_warp];
+
+#pragma unroll
+        for (int i = 0; i < c_rows_per_warp; ++i) {
+            if (full_rows || row0 + i < nrows_x) {
+                const uint8_t * r = x_base + (size_t) i * row_bytes;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 500
+                const uint2 vl = __ldg(((const uint2 *) r) + kbx * 16 + lane16);
+                const uint2 vh = __ldg(((const uint2 *) (r + qh_off)) + kbx * 8 + qh_u2_idx);
+                const int8_t * sc = (const int8_t *) (r + sc_off) + kbx * 16;
+                sc0[i] = (int) __ldg(sc + scale_offset + 0);
+                sc1[i] = (int) __ldg(sc + scale_offset + 4);
+                d[i]   = __half2float(__ldg(((const half *) (r + d_off)) + kbx));
+#else
+                const uint2 vl = (((const uint2 *) r) + kbx * 16 + lane16)[0];
+                const uint2 vh = (((const uint2 *) (r + qh_off)) + kbx * 8 + qh_u2_idx)[0];
+                const int8_t * sc = (const int8_t *) (r + sc_off) + kbx * 16;
+                sc0[i] = (int) sc[scale_offset + 0];
+                sc1[i] = (int) sc[scale_offset + 4];
+                d[i]   = __half2float((((const half *) (r + d_off)) + kbx)[0]);
+#endif
+                const int vh0 = ((int) vh.x) >> vh_shift;
+                const int vh1 = ((int) vh.y) >> vh_shift;
+                q00[i] = (int) (((uint32_t) ((vl.x & 0x0F0F0F0Fu) | ((vh0 << 4) & 0x30303030u)) + 0x60606060u) ^ 0x80808080u);
+                q01[i] = (int) (((uint32_t) ((vl.y & 0x0F0F0F0Fu) | ((vh1 << 4) & 0x30303030u)) + 0x60606060u) ^ 0x80808080u);
+                q10[i] = (int) (((uint32_t) (((vl.x >> 4) & 0x0F0F0F0Fu) | (((vh0 >> 4) << 4) & 0x30303030u)) + 0x60606060u) ^ 0x80808080u);
+                q11[i] = (int) (((uint32_t) (((vl.y >> 4) & 0x0F0F0F0Fu) | (((vh1 >> 4) << 4) & 0x30303030u)) + 0x60606060u) ^ 0x80808080u);
+            } else {
+                q00[i] = q01[i] = q10[i] = q11[i] = 0;
+                sc0[i] = sc1[i] = 0;
+                d[i] = 0.0f;
+            }
+        }
+
+#pragma unroll
+        for (int j = 0; j < c_ncols_dst; ++j) {
+            const block_q8_1 * by = y_base + (size_t) j * stride_col_y + kby;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 500
+            const int u00 = (int) __ldg((const uint32_t *) by[bq8_offset + 0].qs + iqs8 + 0);
+            const int u01 = (int) __ldg((const uint32_t *) by[bq8_offset + 0].qs + iqs8 + 1);
+            const int u10 = (int) __ldg((const uint32_t *) by[bq8_offset + 2].qs + iqs8 + 0);
+            const int u11 = (int) __ldg((const uint32_t *) by[bq8_offset + 2].qs + iqs8 + 1);
+            const float d8_0 = __low2float(__ldg(&by[bq8_offset + 0].ds));
+            const float d8_1 = __low2float(__ldg(&by[bq8_offset + 2].ds));
+#else
+            const int u00 = get_int_b4(by[bq8_offset + 0].qs, iqs8 + 0);
+            const int u01 = get_int_b4(by[bq8_offset + 0].qs, iqs8 + 1);
+            const int u10 = get_int_b4(by[bq8_offset + 2].qs, iqs8 + 0);
+            const int u11 = get_int_b4(by[bq8_offset + 2].qs, iqs8 + 1);
+            const float d8_0 = __low2float(by[bq8_offset + 0].ds);
+            const float d8_1 = __low2float(by[bq8_offset + 2].ds);
+#endif
+#pragma unroll
+            for (int i = 0; i < c_rows_per_warp; ++i) {
+                int s0 = ggml_cuda_dp4a(q00[i], u00, 0);
+                s0     = ggml_cuda_dp4a(q01[i], u01, s0);
+                int s1 = ggml_cuda_dp4a(q10[i], u10, 0);
+                s1     = ggml_cuda_dp4a(q11[i], u11, s1);
+                tmp[j][i] += d[i] * (d8_0 * (s0 * sc0[i]) + d8_1 * (s1 * sc1[i]));
+            }
+        }
+    }
+
+    float * dst_base = dst + (size_t) blockIdx.z * stride_sample_dst + (size_t) blockIdx.y * stride_channel_dst + row0;
+
+#pragma unroll
+    for (int j = 0; j < c_ncols_dst; ++j) {
+#pragma unroll
+        for (int i = 0; i < c_rows_per_warp; ++i) {
+            tmp[j][i] = warp_reduce_sum<32>(tmp[j][i]);
+            if (threadIdx.x == 0 && row0 + i < nrows_x) {
+                dst_base[(size_t) j * stride_col_dst + i] = tmp[j][i];
+            }
+        }
+    }
+}
+
 // Per-row planar Q8_0 Maxwell n=1 kernel using 128-bit coalesced int4 __ldg loads (291+ GB/s on GM200).
 // Supports optional SwiGLU/bias fusion (shared experts ffn_gate_shexp + ffn_up_shexp).
 template <int c_nwarps, int c_rows_per_warp, bool has_fusion>
@@ -3978,6 +4099,33 @@ void ggml_cuda_mul_mat_vec_q(
                 (uint32_t) stride_channel_y, (uint32_t) stride_channel_dst,
                 (uint32_t) s13, (uint32_t) s3);
         };
+        auto launch_planar_q6k_batch = [&](auto n_tag, auto nw_tag, auto rpw_tag) {
+            constexpr int n   = decltype(n_tag)::value;
+            constexpr int nw  = decltype(nw_tag)::value;
+            constexpr int rpw = decltype(rpw_tag)::value;
+            const int nblocks = (ne01 + nw * rpw - 1) / (nw * rpw);
+            const dim3 grid(nblocks, (unsigned) nchannels_dst, (unsigned) ne3);
+            const dim3 block(32, nw, 1);
+            const ggml_cuda_kernel_launch_params lp(grid, block, 0, stream);
+            ggml_cuda_kernel_launch(mul_mat_vec_q6_k_sm52_planar_batch<n, nw, rpw>, lp,
+                src0->data, src1_q8_1_ptr, dst_d, (uint32_t) ne00, (uint32_t) ne01,
+                (uint32_t) stride_col_y, (uint32_t) stride_col_dst,
+                (uint32_t) stride_channel_y, (uint32_t) stride_channel_dst,
+                (uint32_t) s13, (uint32_t) s3);
+        };
+        static const int q6k_batch_mode = []() {
+            const char * v = std::getenv("GGML_CUDA_SM52_Q6K_BATCH");
+            return (!v || v[0] == '\0') ? 1 : std::atoi(v);
+        }();
+        if (q6k_batch_mode >= 1 && ncols_dst >= 5) {
+            switch (ncols_dst) {
+                case 5: launch_planar_q6k_batch(std::integral_constant<int, 5>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}); return;
+                case 6: launch_planar_q6k_batch(std::integral_constant<int, 6>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}); return;
+                case 7: launch_planar_q6k_batch(std::integral_constant<int, 7>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}); return;
+                case 8: launch_planar_q6k_batch(std::integral_constant<int, 8>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}); return;
+                default: break;
+            }
+        }
         switch (ncols_dst) {
             case 1: launch_planar_q6k(std::integral_constant<int, 1>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{}); return;
             case 2: launch_planar_q6k(std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}); return;

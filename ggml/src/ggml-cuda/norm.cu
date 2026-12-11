@@ -1043,6 +1043,91 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
     });
 }
 
+static __global__ void rms_norm_mul_sigmoid_f32_128(
+        const float * __restrict__ x,
+        const float * __restrict__ w,
+        const float * __restrict__ z,
+        float * __restrict__       dst,
+        const int64_t              ne01,
+        const int64_t              ne02,
+        const int64_t              total_rows,
+        const int64_t              sx1,
+        const int64_t              sx2,
+        const int64_t              sx3,
+        const int64_t              sz1,
+        const int64_t              sz2,
+        const int64_t              sz3,
+        const float                eps) {
+    const int64_t row_idx = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
+    if (row_idx >= total_rows) {
+        return;
+    }
+    const int lane = threadIdx.x; // 0..31 -> 32 x float4 = 128 elements
+
+    const int64_t i1  = row_idx % ne01;
+    const int64_t tmp = row_idx / ne01;
+    const int64_t i2  = tmp % ne02;
+    const int64_t i3  = tmp / ne02;
+
+    const float * xc   = x + i3 * sx3 + i2 * sx2 + i1 * sx1;
+    const float * zc   = z + i3 * sz3 + i2 * sz2 + i1 * sz1;
+    float *       dstc = dst + row_idx * 128;
+
+    const float4 xv = ((const float4 *) xc)[lane];
+    const float4 wv = ((const float4 *) w)[lane];
+    const float4 zv = ((const float4 *) zc)[lane];
+
+    float ss = xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
+    ss = warp_reduce_sum<32>(ss);
+    const float sc = rsqrtf(ss / 128.0f + eps);
+
+    float4 out;
+    out.x = (xv.x * sc * wv.x) * (1.0f / (1.0f + expf(-zv.x)));
+    out.y = (xv.y * sc * wv.y) * (1.0f / (1.0f + expf(-zv.y)));
+    out.z = (xv.z * sc * wv.z) * (1.0f / (1.0f + expf(-zv.z)));
+    out.w = (xv.w * sc * wv.w) * (1.0f / (1.0f + expf(-zv.w)));
+    ((float4 *) dstc)[lane] = out;
+}
+
+void ggml_cuda_op_rms_norm_mul_sigmoid_fused(ggml_backend_cuda_context & ctx,
+                                             const ggml_tensor *         rms_norm,
+                                             const ggml_tensor *         w_tensor,
+                                             const ggml_tensor *         z_tensor,
+                                             ggml_tensor *               dst) {
+    const ggml_tensor * x_tensor = rms_norm->src[0];
+    float eps = 0.0f;
+    memcpy(&eps, rms_norm->op_params, sizeof(float));
+
+    GGML_ASSERT(x_tensor->type == GGML_TYPE_F32 && w_tensor->type == GGML_TYPE_F32 &&
+                z_tensor->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(x_tensor->ne[0] == 128 && ggml_is_contiguous(dst));
+
+    const int64_t ne01       = x_tensor->ne[1];
+    const int64_t ne02       = x_tensor->ne[2];
+    const int64_t ne03       = x_tensor->ne[3];
+    const int64_t total_rows = ne01 * ne02 * ne03;
+
+    const int64_t sx1 = x_tensor->nb[1] / sizeof(float);
+    const int64_t sx2 = x_tensor->nb[2] / sizeof(float);
+    const int64_t sx3 = x_tensor->nb[3] / sizeof(float);
+    const int64_t sz1 = z_tensor->nb[1] / sizeof(float);
+    const int64_t sz2 = z_tensor->nb[2] / sizeof(float);
+    const int64_t sz3 = z_tensor->nb[3] / sizeof(float);
+
+    const int warps_per_cta = (total_rows <= 128) ? 1 : 4;
+    const dim3 block_dims(32, warps_per_cta, 1);
+    const dim3 grid_dims((unsigned) ((total_rows + warps_per_cta - 1) / warps_per_cta), 1, 1);
+
+    rms_norm_mul_sigmoid_f32_128<<<grid_dims, block_dims, 0, ctx.stream()>>>(
+        (const float *) x_tensor->data,
+        (const float *) w_tensor->data,
+        (const float *) z_tensor->data,
+        (float *) dst->data,
+        ne01, ne02, total_rows,
+        sx1, sx2, sx3, sz1, sz2, sz3, eps);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * grad  = dst->src[0]; // gradients
     const ggml_tensor * src0f = dst->src[1]; // src0 from forward pass
