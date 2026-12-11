@@ -7,6 +7,7 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
+#include "../src/llama-model.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -1047,6 +1048,119 @@ static std::vector<float> get_logits(
     return ret;
 }
 
+// Virtual models skip fused QKV. Repack the full attention layer after saving the model.
+static void check_qwen4exp_fused_qkv(llama_model * model, const std::vector<llama_token> & tokens,
+                                    const std::vector<float> & logits) {
+    const std::string path = get_tmp_gguf_path();
+    llama_model_save_to_file(model, path.c_str());
+    ggml_context * ctx = nullptr;
+    gguf_context_ptr src(gguf_init_from_file(path.c_str(), { false, &ctx }));
+    ggml_context_ptr tensors(ctx);
+    std::filesystem::remove(path);
+    GGML_ASSERT(src && tensors);
+
+    ggml_tensor * q = ggml_get_tensor(ctx, "blk.1.attn_q.weight");
+    ggml_tensor * k = ggml_get_tensor(ctx, "blk.1.attn_k.weight");
+    ggml_tensor * v = ggml_get_tensor(ctx, "blk.1.attn_v.weight");
+    GGML_ASSERT(q && k && v && q->type == k->type && q->type == v->type);
+    GGML_ASSERT(ggml_is_matrix(q) && ggml_is_matrix(k) && ggml_is_matrix(v));
+    GGML_ASSERT(q->ne[0] == k->ne[0] && q->ne[0] == v->ne[0]);
+
+    const size_t size = ggml_nbytes(q) + ggml_nbytes(k) + ggml_nbytes(v);
+    ggml_context_ptr buf(ggml_init({ ggml_tensor_overhead() + size, nullptr, false }));
+    ggml_tensor * qkv = ggml_new_tensor_2d(buf.get(), q->type, q->ne[0], q->ne[1] + k->ne[1] + v->ne[1]);
+    GGML_ASSERT(ggml_nbytes(qkv) == size);
+    ggml_set_name(qkv, "blk.1.attn_qkv.weight");
+    auto * dst = static_cast<uint8_t *>(qkv->data);
+    for (const auto * t : { q, k, v }) {
+        memcpy(dst, t->data, ggml_nbytes(t));
+        dst += ggml_nbytes(t);
+    }
+
+    gguf_context_ptr fused(gguf_init_empty());
+    gguf_set_kv(fused.get(), src.get());
+    for (int64_t i = 0; i < gguf_get_n_tensors(src.get()); ++i) {
+        auto * t = ggml_get_tensor(ctx, gguf_get_tensor_name(src.get(), i));
+        if (t != q && t != k && t != v) {
+            gguf_add_tensor(fused.get(), t);
+        }
+    }
+    gguf_add_tensor(fused.get(), qkv);
+    const auto close_file = [](FILE * f) { fclose(f); };
+    std::unique_ptr<FILE, decltype(close_file)> file(std::tmpfile(), close_file);
+    GGML_ASSERT(file && gguf_write_to_file_ptr(fused.get(), file.get(), false));
+    rewind(file.get());
+    auto [fused_model, fused_ctx] = get_model_and_ctx(nullptr, file.get(), 0, 0.0f, {});
+    const auto actual = get_logits(fused_model.get(), fused_ctx.get(), tokens);
+    if (actual.size() != logits.size() || !(nmse(logits, actual) < 1e-4)) {
+        throw std::runtime_error("qwen4exp: fused QKV logits differ from separate projections");
+    }
+}
+
+static void check_qwen4exp_output_shards(llama_model * model) {
+    auto * output = model->output;
+    GGML_ASSERT(output && !output->view_src && ggml_is_contiguous(output) && model->output_shards.empty());
+    GGML_ASSERT(ggml_backend_buffer_is_host(output->buffer) && output->ne[1] >= 8);
+
+    const std::vector<std::vector<llama_token>> batches = { { 2 }, { 1, 2, 3, 4, 5, 6, 7 } };
+    llama_context_params params = llama_context_default_params();
+    params.n_threads = 4;
+    params.n_threads_batch = 4;
+    params.n_ubatch = 4;
+
+    auto decode_batches = [&] {
+        llama_context_ptr ctx(llama_init_from_model(model, params));
+        if (!ctx) {
+            throw std::runtime_error("qwen4exp: failed to create output shard test context");
+        }
+        std::vector<std::vector<float>> logits;
+        for (const auto & tokens : batches) {
+            llama_memory_clear(llama_get_memory(ctx.get()), true);
+            logits.push_back(get_logits(model, ctx.get(), tokens));
+        }
+        return logits;
+    };
+    const auto expected = decode_batches();
+
+    const int64_t n_rows = output->ne[1];
+    const int64_t row_bounds[] = { 0, n_rows / 5 + 1, 2 * n_rows / 3 + 1, n_rows };
+    ggml_context_ptr weights(ggml_init({ 4 * ggml_tensor_overhead(), nullptr, true }));
+    GGML_ASSERT(weights);
+    std::vector<llama_model::output_shard> shards;
+    for (size_t i = 0; i < 3; ++i) {
+        const int64_t row0 = row_bounds[i];
+        auto * shard = ggml_view_2d(weights.get(), output, output->ne[0], row_bounds[i + 1] - row0, output->nb[1], row0 * output->nb[1]);
+        GGML_ASSERT(ggml_backend_view_init(shard) == GGML_STATUS_SUCCESS);
+        shards.push_back({ shard, row0 });
+    }
+
+    // Make accidental use of the canonical projection produce distinguishable logits.
+    auto * zero_head = ggml_new_tensor_2d(weights.get(), output->type, output->ne[0], n_rows);
+    ggml_backend_buffer_ptr zero_buffer(ggml_backend_alloc_ctx_tensors_from_buft(weights.get(), ggml_backend_cpu_buffer_type()));
+    GGML_ASSERT(zero_buffer);
+    ggml_backend_buffer_set_usage(zero_buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_buffer_clear(zero_buffer.get(), 0);
+
+    struct restore_head {
+        llama_model * model;
+        ggml_tensor * output;
+
+        ~restore_head() {
+            model->output = output;
+            model->output_shards.clear();
+        }
+    } restore { model, output };
+
+    model->output = zero_head;
+    model->output_shards = std::move(shards);
+    const auto actual = decode_batches();
+    for (size_t i = 0; i < batches.size(); ++i) {
+        if (!(nmse(expected[i], actual[i]) < 1e-6)) {
+            throw std::runtime_error("qwen4exp: sharded output logits differ for a batch of " + std::to_string(batches[i].size()));
+        }
+    }
+}
+
 // entries [n/4, n/2) are embd rows, decoded either as token/embd/token chunks or as one mixed batch
 // returns the llama_process() error code
 static int32_t get_logits_mixed(
@@ -1576,6 +1690,10 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                     if (logits_cpu.empty()) {
                         model_and_ctx_cpu = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, encode);
                         logits_cpu = get_logits(model_and_ctx_cpu.first.get(), model_and_ctx_cpu.second.get(), tokens, encode);
+                        if (arch == LLM_ARCH_QWEN4EXP) {
+                            check_qwen4exp_fused_qkv(model_and_ctx_cpu.first.get(), tokens, logits_cpu);
+                            check_qwen4exp_output_shards(model_and_ctx_cpu.first.get());
+                        }
                     }
                     if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llama_arch_supports_sm_tensor(arch)) {
                         test_executed = true;
