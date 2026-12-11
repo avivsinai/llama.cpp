@@ -4433,34 +4433,12 @@ void ggml_cuda_mul_mat_vec_q(
                 src0->ne[2] <= 65534 &&
                 ncols_dst * nchannels_dst <= SM52_MOE_SORT_MAX_SLOTS &&
                 grp_mode >= 1) {
-                ggml_cuda_pool_alloc<uint32_t> sorted_slots_pool(ctx.pool());
-                uint32_t * sorted_slots_d = nullptr;
-                bool reuse_sort = false;
-                if (ctx.curr_stream_no == 0) {
-                    sm52_moe_sort_cache & sort_cache = get_sm52_moe_sort_cache(ctx.device);
-                    sorted_slots_d = sort_cache.ensure();
-                    if (nchannels_y > 1 && !has_f) {
-                        reuse_sort = sort_cache.consume_for_down(ids, stream, ncols_dst, nchannels_dst, ids_stride);
-                    }
-                    if (!reuse_sort) {
-                        const ggml_cuda_kernel_launch_params lp_sort(dim3(1, 1, 1), dim3(32, 1, 1), 0, stream);
-                        ggml_cuda_kernel_launch(sm52_moe_sort_ids_kernel, lp_sort,
-                            ids_d, (uint32_t) ncols_dst, (uint32_t) nchannels_dst, (uint32_t) ids_stride,
-                            sorted_slots_d);
-                        if (nchannels_y == 1) {
-                            sort_cache.record(ids, stream, ncols_dst, nchannels_dst, ids_stride);
-                        } else {
-                            sort_cache.clear();
-                        }
-                    }
-                } else {
-                    sorted_slots_pool.alloc(SM52_MOE_SORT_MAX_SLOTS);
-                    sorted_slots_d = sorted_slots_pool.get();
-                    const ggml_cuda_kernel_launch_params lp_sort(dim3(1, 1, 1), dim3(32, 1, 1), 0, stream);
-                    ggml_cuda_kernel_launch(sm52_moe_sort_ids_kernel, lp_sort,
-                        ids_d, (uint32_t) ncols_dst, (uint32_t) nchannels_dst, (uint32_t) ids_stride,
-                        sorted_slots_d);
-                }
+                ggml_cuda_pool_alloc<uint32_t> sorted_slots_pool(ctx.pool(), SM52_MOE_SORT_MAX_SLOTS);
+                uint32_t * sorted_slots_d = sorted_slots_pool.get();
+                const ggml_cuda_kernel_launch_params lp_sort(dim3(1, 1, 1), dim3(32, 1, 1), 0, stream);
+                ggml_cuda_kernel_launch(sm52_moe_sort_ids_kernel, lp_sort,
+                    ids_d, (uint32_t) ncols_dst, (uint32_t) nchannels_dst, (uint32_t) ids_stride,
+                    sorted_slots_d);
                 if (src0->type == GGML_TYPE_Q4_K) {
                     constexpr int rpw = 2;
                     const int nblocks = (ne01 + rpw - 1) / rpw;

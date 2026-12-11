@@ -13,9 +13,10 @@
 // registers above 64 and causes tail-wave load imbalance across groups of
 // unequal size), this pipeline:
 // 1. Sorts the N_slots = ncols_dst * nchannels_dst <= 64 (expert_id, tok, ch)
-//    tuples by expert_id in a single 32-thread warp (~2 us, cached from
-//    ffn_gate+up to ffn_down so it runs ONCE per MoE layer).
-// 2. Launches the exact r22-grade Q4_K / Q5_K / Q6_K MoE kernels (same 48-64
+//    tuples by expert_id in a single 32-thread warp (~2-4 us) into a
+//    per-context stream-ordered pool buffer (ctx.pool()) on every invocation:
+//    zero global state, multi-context safe, graph-boundary safe, CUDA-graph safe.
+// 2. Launches the exact r22-grade Q4_K / Q5_K / Q6_K MoE kernels (same 50-62
 //    regs, STACK:0, LOCAL:0, zero tail imbalance, 0-bit-diff math!) reading
 //    from sorted_slots[blockIdx.y * ncols_dst + threadIdx.y], co-locating
 //    colliding experts into the SAME CTA (24 KB RO/Tex L1 cache) and adjacent
@@ -31,58 +32,6 @@ static inline int get_sm52_moe_grouped_mode() {
 }
 
 static constexpr int SM52_MOE_SORT_MAX_SLOTS = 64;
-
-struct sm52_moe_sort_cache {
-    uint32_t          * d_slots = nullptr;
-    const ggml_tensor * last_ids = nullptr;
-    const void        * last_ids_data = nullptr;
-    cudaStream_t        last_stream = nullptr;
-    int64_t             last_ncols = 0;
-    int64_t             last_nch = 0;
-    int64_t             last_stride = 0;
-
-    uint32_t * ensure() {
-        if (!d_slots) {
-            CUDA_CHECK(cudaMalloc(&d_slots, SM52_MOE_SORT_MAX_SLOTS * sizeof(uint32_t)));
-        }
-        return d_slots;
-    }
-
-    bool consume_for_down(const ggml_tensor * ids, cudaStream_t stream,
-                          int64_t ncols_dst, int64_t nchannels_dst, int64_t ids_stride) {
-        const bool hit = d_slots != nullptr &&
-                         ids != nullptr &&
-                         ids == last_ids &&
-                         ids->data == last_ids_data &&
-                         stream == last_stream &&
-                         ncols_dst == last_ncols &&
-                         nchannels_dst == last_nch &&
-                         ids_stride == last_stride;
-        last_ids = nullptr;
-        last_ids_data = nullptr;
-        return hit;
-    }
-
-    void record(const ggml_tensor * ids, cudaStream_t stream,
-                int64_t ncols_dst, int64_t nchannels_dst, int64_t ids_stride) {
-        last_ids      = ids;
-        last_ids_data = ids ? ids->data : nullptr;
-        last_stream   = stream;
-        last_ncols    = ncols_dst;
-        last_nch      = nchannels_dst;
-        last_stride   = ids_stride;
-    }
-
-    void clear() {
-        last_ids = nullptr;
-        last_ids_data = nullptr;
-    }
-};
-
-static inline sm52_moe_sort_cache & get_sm52_moe_sort_cache(int device) {
-    static sm52_moe_sort_cache caches[GGML_CUDA_MAX_DEVICES];
-    return caches[device];
-}
 
 // Single-warp (32-thread) bitonic sort of up to 64 (expert_id, tok, ch) tuples.
 // Key encoding: (exp_key << 16) | (tok << 8) | ch, where exp_key = 0xFFFF for id < 0.
