@@ -1033,19 +1033,14 @@ void ggml_cuda_free_q8_1_cache(const ggml_backend_cuda_context * ctx, int device
     std::lock_guard<std::mutex> lock(g_q8_1_cache_mutex);
     for (auto & slot : g_q8_1_cache_slots) {
         if (slot.ctx == ctx) {
-            if (slot.cache.buf != nullptr) {
-                if (std::getenv("GGML_CUDA_Q8_1_CACHE_STATS") != nullptr) {
-                    GGML_LOG_INFO("q8_1_cache[dev=%d]: hits=%llu misses=%llu rms_fills=%llu\n",
-                        device, (unsigned long long) slot.cache.hits,
-                        (unsigned long long) slot.cache.misses,
-                        (unsigned long long) slot.cache.rms_fills);
-                }
-                ggml_cuda_set_device(device);
-                CUDA_CHECK(cudaFree(slot.cache.buf));
-                slot.cache.buf = nullptr;
-                slot.cache.cap = 0;
+            if (std::getenv("GGML_CUDA_Q8_1_CACHE_STATS") != nullptr &&
+                (slot.cache.hits > 0 || slot.cache.misses > 0 || slot.cache.rms_fills > 0)) {
+                GGML_LOG_INFO("q8_1_cache[dev=%d]: hits=%llu misses=%llu rms_fills=%llu\n",
+                    device, (unsigned long long) slot.cache.hits,
+                    (unsigned long long) slot.cache.misses,
+                    (unsigned long long) slot.cache.rms_fills);
             }
-            slot.cache.valid = false;
+            slot.cache.free_all(device);
             slot.ctx = nullptr;
             break;
         }
@@ -1060,6 +1055,7 @@ struct ggml_cuda_planar_entry {
     ggml_type type = GGML_TYPE_COUNT;
     int nb         = 0;
     int nrows      = 0;
+    int group_rows = 1;
     int device     = -1;
 };
 
@@ -1357,6 +1353,17 @@ bool ggml_cuda_planar_q6k_enabled() {
     return enabled;
 }
 
+bool ggml_cuda_planar_q6k4_enabled() {
+    static const bool enabled = []() {
+        const char * v = std::getenv("GGML_CUDA_SM52_PLANAR_Q6K4");
+        if (!v || v[0] == '\0') {
+            return true;
+        }
+        return std::atoi(v) != 0;
+    }();
+    return enabled;
+}
+
 bool ggml_cuda_planar_q8_0_enabled() {
     static const bool enabled = []() {
         const char * v = std::getenv("GGML_CUDA_SM52_PLANAR_Q8_0");
@@ -1397,6 +1404,22 @@ bool ggml_cuda_planar_q6k_lookup(const void * ptr, int * out_nb) {
         *out_nb = nb;
     }
     return true;
+}
+
+bool ggml_cuda_planar_q6k4_lookup(const void * ptr, int * out_row_nb) {
+    if (g_planar_count.load(std::memory_order_relaxed) == 0 || ptr == nullptr) {
+        return false;
+    }
+    const uintptr_t addr = (uintptr_t) ptr;
+    std::lock_guard<std::mutex> lock(g_planar_mutex);
+    const ggml_cuda_planar_entry * e = sm52_planar_find_locked(addr);
+    if (e != nullptr && e->type == GGML_TYPE_Q6_K && e->group_rows == 4) {
+        if (out_row_nb) {
+            *out_row_nb = e->nb / 4;
+        }
+        return true;
+    }
+    return false;
 }
 
 bool ggml_cuda_planar_q8_0_lookup(const void * ptr, int * out_nb) {
@@ -1498,7 +1521,7 @@ bool ggml_cuda_planar_q6k_maybe_repack(const ggml_tensor * src0, int device, cud
         return false;
     }
     if (const ggml_cuda_planar_entry * existing = sm52_planar_find_locked(src0_addr)) {
-        return existing->type == GGML_TYPE_Q6_K && existing->nb == nb;
+        return existing->type == GGML_TYPE_Q6_K && existing->group_rows == 1 && existing->nb == nb;
     }
 
     sm52_planar_register_stats_once();
@@ -1508,13 +1531,89 @@ bool ggml_cuda_planar_q6k_maybe_repack(const ggml_tensor * src0, int device, cud
     CUDA_CHECK(cudaGetLastError());
 
     ggml_cuda_planar_entry e;
-    e.buffer = root->buffer;
-    e.base   = root_addr;
-    e.end    = root_addr + root_nbytes;
-    e.type   = GGML_TYPE_Q6_K;
-    e.nb     = nb;
-    e.nrows  = (int) root->ne[1];
-    e.device = device;
+    e.buffer     = root->buffer;
+    e.base       = root_addr;
+    e.end        = root_addr + root_nbytes;
+    e.type       = GGML_TYPE_Q6_K;
+    e.nb         = nb;
+    e.nrows      = (int) root->ne[1];
+    e.group_rows = 1;
+    e.device     = device;
+    sm52_planar_insert_sorted_locked(e);
+    return true;
+}
+
+bool ggml_cuda_planar_q6k4_maybe_repack(const ggml_tensor * src0, int device, cudaStream_t stream) {
+    if (!ggml_cuda_planar_q6k4_enabled() || src0 == nullptr || src0->type != GGML_TYPE_Q6_K) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[device].cc;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc >= GGML_CUDA_CC_VOLTA) {
+        return false;
+    }
+    const ggml_tensor * root = src0->view_src ? src0->view_src : src0;
+    if (root->type != GGML_TYPE_Q6_K || root->buffer == nullptr ||
+        ggml_backend_buffer_get_usage(root->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+        return false;
+    }
+    if (root->ne[3] != 1 || src0->ne[3] != 1) {
+        return false;
+    }
+    if (root->ne[0] <= 0 || (root->ne[0] % 512) != 0 || root->ne[1] < 64 || (root->ne[1] % 4) != 0) {
+        return false;
+    }
+    const int nb = (int) (root->ne[0] / QK_K);
+    const int nb_grp = 4 * nb;
+    const size_t row_bytes = (size_t) nb * sizeof(block_q6_K);
+    const size_t grp_bytes = (size_t) nb_grp * sizeof(block_q6_K);
+    if (grp_bytes > 32768 || (grp_bytes % 16) != 0 || !ggml_is_contiguous(root)) {
+        return false;
+    }
+    if (src0->ne[0] != root->ne[0] || src0->nb[1] != root->nb[1] || src0->nb[1] != row_bytes) {
+        return false;
+    }
+    if (root->ne[2] > 1 && (src0->nb[2] != root->nb[2] || (src0->nb[2] % grp_bytes) != 0)) {
+        return false;
+    }
+    const uintptr_t root_addr = (uintptr_t) root->data;
+    const uintptr_t src0_addr = (uintptr_t) src0->data;
+    if ((root_addr % 16) != 0 || src0_addr < root_addr || ((src0_addr - root_addr) % grp_bytes) != 0) {
+        return false;
+    }
+    const size_t root_nbytes = ggml_nbytes(root);
+    if (src0_addr + ggml_nbytes(src0) > root_addr + root_nbytes) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(g_planar_mutex);
+    if (sm52_planar_is_excluded_locked(root->buffer, root_addr, root_addr + root_nbytes)) {
+        return false;
+    }
+    if (const ggml_cuda_planar_entry * existing = sm52_planar_find_locked(src0_addr)) {
+        return existing->type == GGML_TYPE_Q6_K && existing->group_rows == 4 && existing->nb == nb_grp;
+    }
+
+    const int64_t total_rows = root->ne[1] * root->ne[2];
+    const int64_t n_grps = total_rows / 4;
+    if (n_grps <= 0 || n_grps > INT32_MAX) {
+        return false;
+    }
+
+    sm52_planar_register_stats_once();
+    g_planar_stat_repack_q6.fetch_add(1, std::memory_order_relaxed);
+    sm52_repack_q6_k_per_row_kernel<<<(unsigned) n_grps, 128, grp_bytes, stream>>>(
+        (uint8_t *) root->data, nb_grp, (int) n_grps);
+    CUDA_CHECK(cudaGetLastError());
+
+    ggml_cuda_planar_entry e;
+    e.buffer     = root->buffer;
+    e.base       = root_addr;
+    e.end        = root_addr + root_nbytes;
+    e.type       = GGML_TYPE_Q6_K;
+    e.nb         = nb_grp;
+    e.nrows      = (int) n_grps;
+    e.group_rows = 4;
+    e.device     = device;
     sm52_planar_insert_sorted_locked(e);
     return true;
 }
@@ -3144,7 +3243,8 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
     if ((src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && dst->type == GGML_TYPE_F32) {
         // up to 24 tokens few-row MMQ is faster than MMQ, on DGX Spark also faster than MMVQ
-        const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, dst, cc);
+        const bool is_planar_q6k4 = src0->type == GGML_TYPE_Q6_K && ggml_cuda_planar_q6k4_lookup(src0->data);
+        const bool use_mmq_few = !is_planar_q6k4 && ggml_cuda_should_use_mmq_few(src0, src1, ids, dst, cc);
 
         static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
         if (!use_mmq_few && ne2 <= MMVQ_MAX_BATCH_SIZE) {
@@ -4263,13 +4363,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     if (is_concurrent_event_active || cuda_ctx->curr_stream_no != 0) {
                         q8_cache->invalidate();
                     } else {
-                        const bool produced_here = (q8_cache->producer_gen == q8_cache->gen);
                         for (int k = 1; k <= nodes_to_skip; ++k) {
-                            const ggml_tensor * fk = cgraph->nodes[i + k];
-                            if (produced_here && fk->data == q8_cache->src_data) {
-                                continue;
-                            }
-                            q8_cache->invalidate_for_node(fk);
+                            q8_cache->invalidate_for_fused_node(cgraph->nodes[i + k]);
                         }
                     }
                 }

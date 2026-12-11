@@ -17,15 +17,18 @@
 // __ldg loads on Maxwell while preserving exact row stride for view slices.
 
 bool ggml_cuda_planar_q6k_enabled();
+bool ggml_cuda_planar_q6k4_enabled();
 bool ggml_cuda_planar_q8_0_enabled();
 
 bool ggml_cuda_planar_lookup(const void * ptr, ggml_type * out_type = nullptr, int * out_nb = nullptr);
 bool ggml_cuda_planar_q6k_lookup(const void * ptr, int * out_nb = nullptr);
+bool ggml_cuda_planar_q6k4_lookup(const void * ptr, int * out_row_nb = nullptr);
 bool ggml_cuda_planar_q8_0_lookup(const void * ptr, int * out_nb = nullptr);
 
 bool ggml_cuda_planar_q8_0_eligible(const ggml_tensor * src0, int device);
 
 bool ggml_cuda_planar_q6k_maybe_repack(const ggml_tensor * src0, int device, cudaStream_t stream);
+bool ggml_cuda_planar_q6k4_maybe_repack(const ggml_tensor * src0, int device, cudaStream_t stream);
 bool ggml_cuda_planar_q8_0_maybe_repack(const ggml_tensor * src0, int device, cudaStream_t stream);
 
 void ggml_cuda_planar_invalidate_buffer(ggml_backend_buffer_t buffer);
