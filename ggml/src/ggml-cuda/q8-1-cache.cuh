@@ -152,15 +152,20 @@ struct ggml_cuda_q8_1_cache {
         for (int i = 0; i < NUM_SLOTS; ++i) {
             slot_t & s = slots[i];
             if (!s.valid || s.buf == nullptr ||
-                s.src_data != src1->data || s.src_type != src1->type ||
-                s.ne0 != src1->ne[0] || s.ne0_padded != ne10_padded) {
+                s.src_data != src1->data || s.src_type != src1->type) {
                 continue;
             }
-            const bool exact =
+            const bool same_ne0 = (s.ne0 == src1->ne[0] && s.ne0_padded == ne10_padded);
+            const bool exact = same_ne0 &&
                 s.ne1 == src1->ne[1] && s.ne2 == src1->ne[2] && s.ne3 == src1->ne[3] &&
                 s.s1 == s11 && s.s2 == s12 && s.s3 == s13;
-            const bool contig_reshape = s.is_contig && q_contig && s.total_rows == q_rows;
-            if (exact || contig_reshape) {
+            const bool contig_reshape = same_ne0 && s.is_contig && q_contig && s.total_rows == q_rows;
+            const bool flat_unpadded =
+                s.is_contig && q_contig &&
+                s.ne0_padded == s.ne0 && ne10_padded == src1->ne[0] &&
+                (s.ne0 % QK8_1) == 0 && (src1->ne[0] % QK8_1) == 0 &&
+                s.ne0 * s.total_rows == src1->ne[0] * q_rows;
+            if (exact || contig_reshape || flat_unpadded) {
                 s.lru = ++lru_clock;
                 buf = s.buf;
                 return true;

@@ -25,27 +25,24 @@
 #include <initializer_list>
 
 static __global__ void k_shexp_sigmoid_mul_add_f32(
-        const float * __restrict__ moe_out,
-        const float * __restrict__ shexp,
+        const float * moe_out,
+        const float * shexp,
         const float * __restrict__ gate_in,
-        float * __restrict__ dst,
+        float * dst,
         const int ne0_f4) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= ne0_f4) {
         return;
     }
     const int col = blockIdx.y;
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 500
-    const float g = 1.0f / (1.0f + expf(-__ldg(gate_in + col)));
-    const float4 y = __ldg(((const float4 *) moe_out) + (size_t) col * ne0_f4 + idx);
-    const float4 x = __ldg(((const float4 *) shexp)   + (size_t) col * ne0_f4 + idx);
-#else
     const float g = 1.0f / (1.0f + expf(-gate_in[col]));
     const float4 y = ((const float4 *) moe_out)[(size_t) col * ne0_f4 + idx];
     const float4 x = ((const float4 *) shexp)  [(size_t) col * ne0_f4 + idx];
-#endif
     ((float4 *) dst)[(size_t) col * ne0_f4 + idx] = make_float4(
-        y.x + x.x * g, y.y + x.y * g, y.z + x.z * g, y.w + x.w * g);
+        __fadd_rn(y.x, __fmul_rn(x.x, g)),
+        __fadd_rn(y.y, __fmul_rn(x.y, g)),
+        __fadd_rn(y.z, __fmul_rn(x.z, g)),
+        __fadd_rn(y.w, __fmul_rn(x.w, g)));
 }
 
 // the weight scale forms that the fused gate/up/GLU kernels apply: per-tensor or per-expert, NVFP4 (mmvq/mmq) or F8 (mmvf)
@@ -3222,13 +3219,16 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             const char * v = std::getenv("GGML_CUDA_SM52_SHEXP_EPILOGUE");
             return (!v || v[0] == '\0') ? true : (std::atoi(v) != 0);
         }();
-        if (sm52_shexp_epilogue && ggml_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD })) {
+        if (sm52_shexp_epilogue && i + 3 <= cgraph->n_nodes) {
+            static constexpr ggml_op ops3[3] = { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+            const int out_idx = i + 2;
             const ggml_tensor * gate_in = node->src[0];
             const ggml_tensor * mul_n   = cgraph->nodes[i + 1];
             ggml_tensor *       add_n   = cgraph->nodes[i + 2];
             const ggml_tensor * shexp   = (mul_n->src[0] == node) ? mul_n->src[1] : (mul_n->src[1] == node ? mul_n->src[0] : nullptr);
             const ggml_tensor * moe_out = (add_n->src[0] == mul_n) ? add_n->src[1] : (add_n->src[1] == mul_n ? add_n->src[0] : nullptr);
             if (gate_in && shexp && moe_out &&
+                ggml_can_fuse_subgraph(cgraph, i, 3, ops3, &out_idx, 1) &&
                 gate_in->type == GGML_TYPE_F32 && shexp->type == GGML_TYPE_F32 &&
                 moe_out->type == GGML_TYPE_F32 && add_n->type == GGML_TYPE_F32 &&
                 ggml_is_contiguous(gate_in) && ggml_is_contiguous(shexp) &&
@@ -3264,28 +3264,39 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
-    // Fused GDN gated RMSNorm: RMS_NORM(x) * w * SIGMOID(z) (with optional VIEW for z_2d in qwen4exp)
+    // Fused GDN gated RMSNorm: RMS_NORM(x) * w * SIGMOID(z) (with 0..2 VIEWs for z_2d in qwen4exp)
     if (node->op == GGML_OP_RMS_NORM && node->ne[0] == 128 && node->type == GGML_TYPE_F32) {
         static const bool sm52_norm_sig = []() {
             const char * v = std::getenv("GGML_CUDA_SM52_NORM_SIGMOID");
             return (!v || v[0] == '\0') ? true : (std::atoi(v) != 0);
         }();
         if (sm52_norm_sig && ggml_cuda_info().devices[cuda_ctx->device].warp_size == 32) {
-            for (int has_view = 0; has_view <= 1; ++has_view) {
-                const int n_ops = has_view ? 5 : 4;
+            for (int n_views = 0; n_views <= 2; ++n_views) {
+                const int n_ops = 4 + n_views;
                 if (i + n_ops > cgraph->n_nodes) {
                     continue;
                 }
                 const ggml_tensor * mul_w = cgraph->nodes[i + 1];
-                const ggml_tensor * view_z = has_view ? cgraph->nodes[i + 2] : nullptr;
-                const ggml_tensor * sig   = cgraph->nodes[i + 2 + has_view];
-                ggml_tensor *       mul_g = cgraph->nodes[i + 3 + has_view];
-                if (mul_w->op != GGML_OP_MUL || (has_view && view_z->op != GGML_OP_VIEW) ||
-                    sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID ||
+                if (mul_w->op != GGML_OP_MUL) {
+                    continue;
+                }
+                bool views_ok = true;
+                for (int v = 0; v < n_views; ++v) {
+                    if (cgraph->nodes[i + 2 + v]->op != GGML_OP_VIEW) {
+                        views_ok = false;
+                        break;
+                    }
+                }
+                if (!views_ok) {
+                    continue;
+                }
+                const ggml_tensor * sig   = cgraph->nodes[i + 2 + n_views];
+                ggml_tensor *       mul_g = cgraph->nodes[i + 3 + n_views];
+                if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID ||
                     mul_g->op != GGML_OP_MUL) {
                     continue;
                 }
-                if (has_view && sig->src[0] != view_z) {
+                if (n_views > 0 && sig->src[0] != cgraph->nodes[i + 1 + n_views]) {
                     continue;
                 }
                 const ggml_tensor * w = (mul_w->src[0] == node) ? mul_w->src[1] : (mul_w->src[1] == node ? mul_w->src[0] : nullptr);
@@ -3307,9 +3318,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                     (z->nb[1] & 15u) != 0u || (z->nb[2] & 15u) != 0u || (z->nb[3] & 15u) != 0u) {
                     continue;
                 }
-                int idxs[4] = { i, i + 1, i + 2 + has_view, i + 3 + has_view };
+                int idxs[4] = { i, i + 1, i + 2 + n_views, i + 3 + n_views };
                 static constexpr ggml_op ops4[4] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
-                int out_idx = i + 3 + has_view;
+                int out_idx = i + 3 + n_views;
                 const bool x_same_inplace = (mul_g->data == x->data && ggml_is_contiguous(x));
                 const bool z_same_inplace = (mul_g->data == z->data && ggml_is_contiguous(z));
                 const bool safe_alias =
@@ -3420,6 +3431,51 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (i + 2 < cgraph->n_nodes &&
+            cgraph->nodes[i]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i]) == GGML_UNARY_OP_SIGMOID &&
+            cgraph->nodes[i]->ne[0] == 1 && cgraph->nodes[i]->ne[2] == 1 && cgraph->nodes[i]->ne[3] == 1) {
+            static constexpr ggml_op ops3[3] = { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+            const int out_idx = i + 2;
+            if (ggml_can_fuse_subgraph(cgraph, i, 3, ops3, &out_idx, 1)) {
+                add_alloc_deps(i, i + 2);
+                i += 2;
+                continue;
+            }
+        }
+        if (cgraph->nodes[i]->op == GGML_OP_RMS_NORM && cgraph->nodes[i]->ne[0] == 128 && cgraph->nodes[i]->type == GGML_TYPE_F32) {
+            bool matched_norm_sig = false;
+            for (int n_views = 0; n_views <= 2; ++n_views) {
+                const int n_ops = 4 + n_views;
+                if (i + n_ops > cgraph->n_nodes || cgraph->nodes[i + 1]->op != GGML_OP_MUL) {
+                    continue;
+                }
+                bool views_ok = true;
+                for (int v = 0; v < n_views; ++v) {
+                    if (cgraph->nodes[i + 2 + v]->op != GGML_OP_VIEW) {
+                        views_ok = false;
+                        break;
+                    }
+                }
+                if (!views_ok) {
+                    continue;
+                }
+                int idxs[4] = { i, i + 1, i + 2 + n_views, i + 3 + n_views };
+                static constexpr ggml_op ops4[4] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
+                int out_idx = i + 3 + n_views;
+                if (cgraph->nodes[i + 2 + n_views]->op == GGML_OP_UNARY &&
+                    ggml_get_unary_op(cgraph->nodes[i + 2 + n_views]) == GGML_UNARY_OP_SIGMOID &&
+                    cgraph->nodes[i + 3 + n_views]->op == GGML_OP_MUL &&
+                    ggml_can_fuse_subgraph_ext(cgraph, idxs, 4, ops4, &out_idx, 1)) {
+                    add_alloc_deps(i, i + 3 + n_views);
+                    i += n_ops - 1;
+                    matched_norm_sig = true;
+                    break;
+                }
+            }
+            if (matched_norm_sig) {
+                continue;
+            }
+        }
         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
             ggml_tensor * glu  = cgraph->nodes[i + 2];
