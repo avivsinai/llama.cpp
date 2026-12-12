@@ -967,7 +967,7 @@ static inline int ggml_cuda_sm86_mmvf_bf16_max_n() {
             const int n = std::atoi(v);
             return n < 1 ? 1 : (n > MMVF_MAX_BATCH_SIZE ? MMVF_MAX_BATCH_SIZE : n);
         }
-        return 6;
+        return 3;
     }();
     return max_n;
 }
@@ -979,9 +979,129 @@ static inline int ggml_cuda_sm86_mmvf_f32_max_n() {
             const int n = std::atoi(v);
             return n < 1 ? 1 : (n > MMVF_MAX_BATCH_SIZE ? MMVF_MAX_BATCH_SIZE : n);
         }
-        return 8;
+        return 6;
     }();
     return max_n;
+}
+
+static inline int ggml_cuda_sm86_mmvf_rpw_override() {
+    static const int rpw = []() {
+        const char * v = std::getenv("GGML_CUDA_SM86_MMVF_RPW");
+        return (v && v[0] != '\0') ? std::atoi(v) : 0;
+    }();
+    return rpw;
+}
+
+// Unfused 2-rows-per-warp 128-bit BF16 MMVF for sm_86+ small batches (n = 2..3):
+// Shares y loads across 2 rows with zero shared memory and zero __syncthreads().
+template <int ncols_dst, int rpw>
+static __global__ void __launch_bounds__(128, 4)
+mul_mat_vec_bf16_sm86_i4_rpw(
+        const uint16_t * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst,
+        const int ncols, const int nrows,
+        const int64_t stride_row, const int64_t stride_col_y, const int64_t stride_col_dst,
+        const uint3 channel_ratio, const int64_t stride_channel_x, const int64_t stride_channel_y, const int64_t stride_channel_dst,
+        const uint3 sample_ratio, const int64_t stride_sample_x, const int64_t stride_sample_y, const int64_t stride_sample_dst) {
+    static_assert(rpw == 2 || rpw == 4, "rpw must be 2 or 4");
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int row0    = (blockIdx.x * 4 + warp_id) * rpw;
+    if (row0 >= nrows) {
+        return;
+    }
+
+    const int channel_dst = blockIdx.y;
+    const int channel_x   = fastdiv((uint32_t) channel_dst, channel_ratio);
+    const int sample_dst  = blockIdx.z;
+    const int sample_x    = fastdiv((uint32_t) sample_dst, sample_ratio);
+
+    const uint16_t * x_base = x + int64_t(sample_x) * stride_sample_x + int64_t(channel_x) * stride_channel_x + int64_t(row0) * stride_row;
+    const uint4    * __restrict__ x8_0 = reinterpret_cast<const uint4 *>(x_base);
+    const int64_t    stride_row_u4 = stride_row >> 3;
+    const float4   * __restrict__ y4 = reinterpret_cast<const float4 *>(
+        y + int64_t(sample_dst) * stride_sample_y + int64_t(channel_dst) * stride_channel_y);
+    float * __restrict__ dst_row =
+        dst + int64_t(sample_dst) * stride_sample_dst + int64_t(channel_dst) * stride_channel_dst + row0;
+
+    const int     ncols8        = ncols >> 3;
+    const int64_t stride_col_y4 = stride_col_y >> 2;
+
+    float sumf[rpw][ncols_dst];
+#pragma unroll
+    for (int i = 0; i < rpw; ++i) {
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            sumf[i][j] = 0.0f;
+        }
+    }
+
+    if (row0 + rpw <= nrows) {
+        for (int c = lane; c < ncols8; c += 32) {
+            uint4 u[rpw];
+#pragma unroll
+            for (int i = 0; i < rpw; ++i) {
+                u[i] = __ldg(x8_0 + int64_t(i) * stride_row_u4 + c);
+            }
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                const float4 * yj  = y4 + int64_t(j) * stride_col_y4 + (c << 1);
+                const float4   vya = __ldg(yj);
+                const float4   vyb = __ldg(yj + 1);
+#pragma unroll
+                for (int i = 0; i < rpw; ++i) {
+                    sumf[i][j] = fmaf(__uint_as_float(u[i].x << 16),         vya.x, sumf[i][j]);
+                    sumf[i][j] = fmaf(__uint_as_float(u[i].x & 0xFFFF0000u), vya.y, sumf[i][j]);
+                    sumf[i][j] = fmaf(__uint_as_float(u[i].y << 16),         vya.z, sumf[i][j]);
+                    sumf[i][j] = fmaf(__uint_as_float(u[i].y & 0xFFFF0000u), vya.w, sumf[i][j]);
+                    sumf[i][j] = fmaf(__uint_as_float(u[i].z << 16),         vyb.x, sumf[i][j]);
+                    sumf[i][j] = fmaf(__uint_as_float(u[i].z & 0xFFFF0000u), vyb.y, sumf[i][j]);
+                    sumf[i][j] = fmaf(__uint_as_float(u[i].w << 16),         vyb.z, sumf[i][j]);
+                    sumf[i][j] = fmaf(__uint_as_float(u[i].w & 0xFFFF0000u), vyb.w, sumf[i][j]);
+                }
+            }
+        }
+    } else {
+        for (int c = lane; c < ncols8; c += 32) {
+            uint4 u[rpw];
+#pragma unroll
+            for (int i = 0; i < rpw; ++i) {
+                u[i] = (row0 + i < nrows) ? __ldg(x8_0 + int64_t(i) * stride_row_u4 + c) : make_uint4(0, 0, 0, 0);
+            }
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                const float4 * yj  = y4 + int64_t(j) * stride_col_y4 + (c << 1);
+                const float4   vya = __ldg(yj);
+                const float4   vyb = __ldg(yj + 1);
+#pragma unroll
+                for (int i = 0; i < rpw; ++i) {
+                    if (row0 + i < nrows) {
+                        sumf[i][j] = fmaf(__uint_as_float(u[i].x << 16),         vya.x, sumf[i][j]);
+                        sumf[i][j] = fmaf(__uint_as_float(u[i].x & 0xFFFF0000u), vya.y, sumf[i][j]);
+                        sumf[i][j] = fmaf(__uint_as_float(u[i].y << 16),         vya.z, sumf[i][j]);
+                        sumf[i][j] = fmaf(__uint_as_float(u[i].y & 0xFFFF0000u), vya.w, sumf[i][j]);
+                        sumf[i][j] = fmaf(__uint_as_float(u[i].z << 16),         vyb.x, sumf[i][j]);
+                        sumf[i][j] = fmaf(__uint_as_float(u[i].z & 0xFFFF0000u), vyb.y, sumf[i][j]);
+                        sumf[i][j] = fmaf(__uint_as_float(u[i].w << 16),         vyb.z, sumf[i][j]);
+                        sumf[i][j] = fmaf(__uint_as_float(u[i].w & 0xFFFF0000u), vyb.w, sumf[i][j]);
+                    }
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int i = 0; i < rpw; ++i) {
+        if (row0 + i < nrows) {
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                const float v = warp_reduce_sum<32, true>(sumf[i][j]);
+                if (lane == 0) {
+                    dst_row[int64_t(j) * stride_col_dst + i] = v;
+                }
+            }
+        }
+    }
 }
 
 template <int ncols_dst, int wpr, bool has_fusion>
@@ -1430,6 +1550,26 @@ static bool launch_mul_mat_vec_f_sm86_i4(
             channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
             sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
             has_fusion, block_nums, block_dims, stream);
+    }
+
+    if constexpr (std::is_same_v<T, nv_bfloat16>) {
+        if (!has_fusion) {
+            const uint16_t * x_u16 = reinterpret_cast<const uint16_t *>(x);
+            const int rpw_ovr = ggml_cuda_sm86_mmvf_rpw_override();
+            const bool use_rpw2 =
+                (rpw_ovr == 2 && ncols_dst <= 4) ||
+                (rpw_ovr == 0 && ncols_dst >= 2 && ncols_dst <= 3 && total_rows >= int64_t(nsm) * 16);
+            if (use_rpw2) {
+                const dim3 block_nums((nrows + 7) / 8, nchannels_dst, nsamples_dst);
+                switch (ncols_dst) {
+                    case 1: mul_mat_vec_bf16_sm86_i4_rpw<1, 2><<<block_nums, block_dims, 0, stream>>>(x_u16, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst); return true;
+                    case 2: mul_mat_vec_bf16_sm86_i4_rpw<2, 2><<<block_nums, block_dims, 0, stream>>>(x_u16, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst); return true;
+                    case 3: mul_mat_vec_bf16_sm86_i4_rpw<3, 2><<<block_nums, block_dims, 0, stream>>>(x_u16, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst); return true;
+                    case 4: mul_mat_vec_bf16_sm86_i4_rpw<4, 2><<<block_nums, block_dims, 0, stream>>>(x_u16, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst); return true;
+                    default: break;
+                }
+            }
+        }
     }
 
     const dim3 block_nums((nrows + 3) / 4, nchannels_dst, nsamples_dst);

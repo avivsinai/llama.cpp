@@ -266,7 +266,8 @@ static __global__ void mul_mat_vec_q8_0_sm86_planar_i4_fused(
 // Native sm_86+ 128-bit (int4) Planar Q8_0 MoE (MUL_MAT_ID) kernel for n=1..8 (unfused & fused gate+up+GLU).
 // Works with per-row 3D in-place planar Q8_0 (zero extra VRAM) and optional bitonic-sorted sorted_slots for L1/L2 reuse.
 template <int c_rpw, bool has_fusion, bool c_n1_mode>
-static __global__ void mul_mat_vec_q8_0_sm86_planar_moe(
+static __global__ void __launch_bounds__(c_n1_mode ? 128 : 256, c_n1_mode ? 4 : 2)
+mul_mat_vec_q8_0_sm86_planar_moe(
         const void * __restrict__ vx, const void * __restrict__ vy, const int32_t * __restrict__ ids,
         const ggml_cuda_mm_fusion_args_device fusion, float * __restrict__ dst,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
@@ -343,23 +344,13 @@ static __global__ void mul_mat_vec_q8_0_sm86_planar_moe(
     float tmp_gate[c_rpw] = {0.0f};
 
     if (row0 + c_rpw <= nrows_x) {
-        const int4 * px[c_rpw];
-        const half * pd[c_rpw];
-        const int4 * pgx[c_rpw];
-        const half * pgd[c_rpw];
-#pragma unroll
-        for (int i = 0; i < c_rpw; ++i) {
-            const uint8_t * r = x_base + (size_t) i * row_bytes;
-            px[i] = ((const int4 *) r) + threadIdx.x;
-            pd[i] = ((const half *) (r + d_off)) + blk0;
-            if constexpr (has_fusion) {
-                if (use_gate) {
-                    const uint8_t * rg = g_base + (size_t) i * row_bytes;
-                    pgx[i] = ((const int4 *) rg) + threadIdx.x;
-                    pgd[i] = ((const half *) (rg + d_off)) + blk0;
-                }
-            }
-        }
+        const size_t row_i4 = row_bytes >> 4;
+        const size_t row_h  = row_bytes >> 1;
+        const int4 * px0 = ((const int4 *) x_base) + threadIdx.x;
+        const half * pd0 = ((const half *) (x_base + d_off)) + blk0;
+        const int4 * pgx0 = (has_fusion && use_gate) ? (((const int4 *) g_base) + threadIdx.x) : nullptr;
+        const half * pgd0 = (has_fusion && use_gate) ? (((const half *) (g_base + d_off)) + blk0) : nullptr;
+
         for (int blk = blk0; blk < nb; blk += 16) {
             const block_q8_1 * by = y_base + blk;
             const int * py = ((const int *) by->qs) + qoff;
@@ -369,32 +360,44 @@ static __global__ void mul_mat_vec_q8_0_sm86_planar_moe(
             const int uy3 = sm86_q8_ldg_i32(py + 3);
             const float d8 = sm86_q8_ldg_d8(by);
 
+            int4  qx_arr[c_rpw];
+            float dx_arr[c_rpw];
 #pragma unroll
             for (int i = 0; i < c_rpw; ++i) {
-                const int4  qx = sm86_q8_ldg_i4(px[i]);
-                const float dx = sm86_q8_ldg_f16(pd[i]);
-                px[i] += 32;
-                pd[i] += 16;
-                int s = ggml_cuda_dp4a(qx.x, uy0, 0);
-                s     = ggml_cuda_dp4a(qx.y, uy1, s);
-                s     = ggml_cuda_dp4a(qx.z, uy2, s);
-                s     = ggml_cuda_dp4a(qx.w, uy3, s);
-                tmp[i] += (dx * d8) * float(s);
-
-                if constexpr (has_fusion) {
-                    if (use_gate) {
-                        const int4  qg = sm86_q8_ldg_i4(pgx[i]);
-                        const float dg = sm86_q8_ldg_f16(pgd[i]);
-                        pgx[i] += 32;
-                        pgd[i] += 16;
-                        int sg = ggml_cuda_dp4a(qg.x, uy0, 0);
-                        sg     = ggml_cuda_dp4a(qg.y, uy1, sg);
-                        sg     = ggml_cuda_dp4a(qg.z, uy2, sg);
-                        sg     = ggml_cuda_dp4a(qg.w, uy3, sg);
-                        tmp_gate[i] += (dg * d8) * float(sg);
+                qx_arr[i] = sm86_q8_ldg_i4(px0 + (size_t) i * row_i4);
+                dx_arr[i] = sm86_q8_ldg_f16(pd0 + (size_t) i * row_h);
+            }
+#pragma unroll
+            for (int i = 0; i < c_rpw; ++i) {
+                int s = ggml_cuda_dp4a(qx_arr[i].x, uy0, 0);
+                s     = ggml_cuda_dp4a(qx_arr[i].y, uy1, s);
+                s     = ggml_cuda_dp4a(qx_arr[i].z, uy2, s);
+                s     = ggml_cuda_dp4a(qx_arr[i].w, uy3, s);
+                tmp[i] += (dx_arr[i] * d8) * float(s);
+            }
+            if constexpr (has_fusion) {
+                if (use_gate) {
+                    int4  qg_arr[c_rpw];
+                    float dg_arr[c_rpw];
+#pragma unroll
+                    for (int i = 0; i < c_rpw; ++i) {
+                        qg_arr[i] = sm86_q8_ldg_i4(pgx0 + (size_t) i * row_i4);
+                        dg_arr[i] = sm86_q8_ldg_f16(pgd0 + (size_t) i * row_h);
                     }
+#pragma unroll
+                    for (int i = 0; i < c_rpw; ++i) {
+                        int sg = ggml_cuda_dp4a(qg_arr[i].x, uy0, 0);
+                        sg     = ggml_cuda_dp4a(qg_arr[i].y, uy1, sg);
+                        sg     = ggml_cuda_dp4a(qg_arr[i].z, uy2, sg);
+                        sg     = ggml_cuda_dp4a(qg_arr[i].w, uy3, sg);
+                        tmp_gate[i] += (dg_arr[i] * d8) * float(sg);
+                    }
+                    pgx0 += 32;
+                    pgd0 += 16;
                 }
             }
+            px0 += 32;
+            pd0 += 16;
         }
     } else {
         for (int blk = blk0; blk < nb; blk += 16) {
