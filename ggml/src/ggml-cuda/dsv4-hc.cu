@@ -407,3 +407,186 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             GGML_ABORT("unsupported type: %s", ggml_type_name(dst->type));
     }
 }
+
+template <bool gated>
+static __global__ void dsv4_hc_post_rms_norm_mul_f32_2048(
+        const float * __restrict__ x,
+        const float * __restrict__ residual,
+        const float * __restrict__ post,
+        const float * __restrict__ mul,
+        float * __restrict__       post_dst,
+        float * __restrict__       norm_dst,
+        int64_t                    hc,
+        int64_t                    sx1,
+        int64_t                    sr1,
+        int64_t                    sr2,
+        int64_t                    sp0,
+        int64_t                    sp1,
+        int64_t                    sd1,
+        int64_t                    sd2,
+        int64_t                    mul_stride_row,
+        int64_t                    mul_nrows,
+        float                      gate_scale_in,
+        float                      gate_scale_out,
+        float                      eps) {
+    constexpr int n_embd     = 2048;
+    constexpr int block_size = 512;
+
+    const int idst = blockIdx.x;
+    const int it   = blockIdx.y;
+    const int tid  = threadIdx.x;
+
+    __shared__ float s_sum[32];
+
+    ggml_cuda_pdl_sync();
+
+    float p = post[idst * sp0 + it * sp1];
+    if constexpr (gated) {
+        p = gate_scale_out * (1.0f / (1.0f + expf(-(gate_scale_in * p))));
+    }
+
+    const float4 xv = ((const float4 *) (x + it * sx1))[tid];
+    const float4 rv = ((const float4 *) (residual + idst * sr1 + it * sr2))[tid];
+    const float4 s  = make_float4(xv.x * p + rv.x, xv.y * p + rv.y, xv.z * p + rv.z, xv.w * p + rv.w);
+    ((float4 *) (post_dst + idst * sd1 + it * sd2))[tid] = s;
+
+    float tmp = s.x * s.x + s.y * s.y + s.z * s.z + s.w * s.w;
+    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+    const float scale = rsqrtf(tmp / n_embd + eps);
+
+    const int64_t mul_row = (mul_nrows == 1) ? 0 : idst;
+    const float4 m = ((const float4 *) (mul + mul_row * mul_stride_row))[tid];
+    const float4 r = make_float4((scale * s.x) * m.x, (scale * s.y) * m.y, (scale * s.z) * m.z, (scale * s.w) * m.w);
+    ((float4 *) (norm_dst + (int64_t) (it * hc + idst) * n_embd))[tid] = r;
+}
+
+static inline bool dsv4_hc_ranges_disjoint(const ggml_tensor * a, const ggml_tensor * b) {
+    const uintptr_t a0 = (uintptr_t) a->data;
+    const uintptr_t a1 = a0 + ggml_nbytes(a);
+    const uintptr_t b0 = (uintptr_t) b->data;
+    const uintptr_t b1 = b0 + ggml_nbytes(b);
+    return a1 <= b0 || b1 <= a0;
+}
+
+bool ggml_cuda_dsv4_hc_post_rms_norm_mul_eligible(const ggml_tensor * post_dst, const ggml_tensor * rms_node,
+        const ggml_tensor * mul_node, const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out) {
+    if (!post_dst || !rms_node || !mul_node) {
+        return false;
+    }
+    if (post_dst->op != GGML_OP_DSV4_HC_POST || rms_node->op != GGML_OP_RMS_NORM || mul_node->op != GGML_OP_MUL) {
+        return false;
+    }
+    if (post_dst->src[3] != nullptr || rms_node->src[0] != post_dst) {
+        return false;
+    }
+    if (mul_node->src[0] == mul_node->src[1] || (mul_node->src[0] != rms_node && mul_node->src[1] != rms_node)) {
+        return false;
+    }
+    const ggml_tensor * x        = post_dst->src[0];
+    const ggml_tensor * residual = post_dst->src[1];
+    const ggml_tensor * gamma    = (mul_node->src[0] == rms_node) ? mul_node->src[1] : mul_node->src[0];
+    const bool          gated    = gate_scale_out != nullptr;
+    const ggml_tensor * post     = gated
+        ? (gate_scale_in != nullptr ? gate_scale_in->src[0] : gate_scale_out->src[0]->src[0])
+        : post_dst->src[2];
+    if (!x || !residual || !post || !gamma) {
+        return false;
+    }
+    if (post_dst->type != GGML_TYPE_F32 || rms_node->type != GGML_TYPE_F32 || mul_node->type != GGML_TYPE_F32 ||
+        x->type != GGML_TYPE_F32 || residual->type != GGML_TYPE_F32 || post->type != GGML_TYPE_F32 || gamma->type != GGML_TYPE_F32) {
+        return false;
+    }
+    constexpr int64_t n_embd = 2048;
+    const int64_t hc       = residual->ne[1];
+    const int64_t n_tokens = x->ne[1];
+    if (x->ne[0] != n_embd || residual->ne[0] != n_embd || post_dst->ne[0] != n_embd ||
+        mul_node->ne[0] != n_embd || gamma->ne[0] != n_embd) {
+        return false;
+    }
+    if (hc <= 0 || n_tokens <= 0 || n_tokens > 65535 ||
+        x->ne[2] != 1 || x->ne[3] != 1 ||
+        post_dst->ne[1] != hc || post_dst->ne[2] != n_tokens || post_dst->ne[3] != 1 ||
+        mul_node->ne[1] != hc || mul_node->ne[2] != n_tokens || mul_node->ne[3] != 1 ||
+        residual->ne[2] != n_tokens || residual->ne[3] != 1 ||
+        post->ne[0] != hc || post->ne[1] != n_tokens || post->ne[2] != 1 || post->ne[3] != 1 ||
+        (gamma->ne[1] != hc && gamma->ne[1] != 1) || gamma->ne[2] != 1 || gamma->ne[3] != 1) {
+        return false;
+    }
+    if (x->nb[0] != sizeof(float) || residual->nb[0] != sizeof(float) ||
+        post_dst->nb[0] != sizeof(float) || mul_node->nb[0] != sizeof(float) || gamma->nb[0] != sizeof(float)) {
+        return false;
+    }
+    if (!ggml_is_contiguous(mul_node) || !ggml_is_contiguous(gamma)) {
+        return false;
+    }
+    // Stride alignment for float4 (16B) vector access on all rows.
+    if ((x->nb[1] & 15u) != 0u || (residual->nb[1] & 15u) != 0u || (residual->nb[2] & 15u) != 0u ||
+        (post_dst->nb[1] & 15u) != 0u || (post_dst->nb[2] & 15u) != 0u || (gamma->nb[1] & 15u) != 0u) {
+        return false;
+    }
+    // Check base pointer alignment & non-aliasing once buffers are allocated (try_fuse time).
+    if (post_dst->data != nullptr && mul_node->data != nullptr) {
+        if (!x->data || !residual->data || !post->data || !gamma->data) {
+            return false;
+        }
+        if (((uintptr_t) x->data & 15u) != 0u || ((uintptr_t) residual->data & 15u) != 0u ||
+            ((uintptr_t) post_dst->data & 15u) != 0u || ((uintptr_t) mul_node->data & 15u) != 0u ||
+            ((uintptr_t) gamma->data & 15u) != 0u) {
+            return false;
+        }
+        if (!dsv4_hc_ranges_disjoint(post_dst, mul_node) ||
+            !dsv4_hc_ranges_disjoint(post_dst, x) || !dsv4_hc_ranges_disjoint(mul_node, x) ||
+            !dsv4_hc_ranges_disjoint(mul_node, residual) ||
+            !dsv4_hc_ranges_disjoint(post_dst, post) || !dsv4_hc_ranges_disjoint(mul_node, post) ||
+            !dsv4_hc_ranges_disjoint(post_dst, gamma) || !dsv4_hc_ranges_disjoint(mul_node, gamma)) {
+            return false;
+        }
+        // In-place residual update is only safe when strides and base address match identically.
+        if (!dsv4_hc_ranges_disjoint(post_dst, residual) &&
+            (post_dst->data != residual->data || post_dst->nb[1] != residual->nb[1] || post_dst->nb[2] != residual->nb[2])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void ggml_cuda_op_dsv4_hc_post_rms_norm_mul(ggml_backend_cuda_context & ctx, ggml_tensor * post_dst,
+        const ggml_tensor * rms_node, ggml_tensor * mul_node,
+        const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out) {
+    const ggml_tensor * x        = post_dst->src[0];
+    const ggml_tensor * residual = post_dst->src[1];
+    const ggml_tensor * gamma    = (mul_node->src[0] == rms_node) ? mul_node->src[1] : mul_node->src[0];
+    const bool          gated    = gate_scale_out != nullptr;
+    const ggml_tensor * post     = gated
+        ? (gate_scale_in != nullptr ? gate_scale_in->src[0] : gate_scale_out->src[0]->src[0])
+        : post_dst->src[2];
+
+    const float gate_in  = (gated && gate_scale_in != nullptr) ? ggml_get_op_params_f32(gate_scale_in, 0) : 1.0f;
+    const float gate_out = gated ? ggml_get_op_params_f32(gate_scale_out, 0) : 1.0f;
+    float eps = 0.0f;
+    memcpy(&eps, rms_node->op_params, sizeof(float));
+
+    const int64_t hc       = residual->ne[1];
+    const int64_t n_tokens = x->ne[1];
+
+    const dim3 grid_dims((unsigned) hc, (unsigned) n_tokens, 1);
+    const dim3 block_dims(512, 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
+
+    auto kernel = gated ? dsv4_hc_post_rms_norm_mul_f32_2048<true> : dsv4_hc_post_rms_norm_mul_f32_2048<false>;
+    ggml_cuda_kernel_launch(kernel, launch_params,
+            (const float *) x->data, (const float *) residual->data,
+            (const float *) post->data, (const float *) gamma->data,
+            (float *) post_dst->data, (float *) mul_node->data,
+            hc,
+            (int64_t) (x->nb[1] / sizeof(float)),
+            (int64_t) (residual->nb[1] / sizeof(float)),
+            (int64_t) (residual->nb[2] / sizeof(float)),
+            (int64_t) (post->nb[0] / sizeof(float)),
+            (int64_t) (post->nb[1] / sizeof(float)),
+            (int64_t) (post_dst->nb[1] / sizeof(float)),
+            (int64_t) (post_dst->nb[2] / sizeof(float)),
+            (int64_t) (gamma->nb[1] / sizeof(float)),
+            gamma->ne[1],
+            gate_in, gate_out, eps);
+}
