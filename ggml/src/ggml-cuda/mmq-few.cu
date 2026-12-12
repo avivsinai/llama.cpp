@@ -1728,7 +1728,16 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
         case GGML_TYPE_Q4_K:   return 4;
         case GGML_TYPE_IQ4_NL: return 4;
         case GGML_TYPE_Q6_K:   return 4;
-        case GGML_TYPE_Q8_0:   return 5;
+        case GGML_TYPE_Q8_0: {
+            static const int q8_min = []() {
+                const char * v = std::getenv("GGML_CUDA_SM86_Q8_MMQ_FEW_MIN_NCOLS");
+                if (!v || v[0] == '\0') {
+                    return 5;
+                }
+                return std::atoi(v);
+            }();
+            return q8_min;
+        }
         case GGML_TYPE_IQ3_S:  return 5;
         case GGML_TYPE_IQ4_XS: return 6;
         default:               return 0;

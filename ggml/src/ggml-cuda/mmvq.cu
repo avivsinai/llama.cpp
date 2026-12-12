@@ -4461,15 +4461,50 @@ void ggml_cuda_mul_mat_vec_q(
         (!fusion || !fusion->gate || ggml_cuda_planar_q8_0_eligible(fusion->gate, ctx.device)) &&
         ggml_cuda_planar_q8_0_maybe_repack(src0, ctx.device, stream) &&
         (!fusion || !fusion->gate || ggml_cuda_planar_q8_0_maybe_repack(fusion->gate, ctx.device, stream))) {
-        auto launch_sm86_unfused = [&](auto n_tag, auto nw_tag, auto rpw_tag) {
-            constexpr int n   = decltype(n_tag)::value;
-            constexpr int nw  = decltype(nw_tag)::value;
-            constexpr int rpw = decltype(rpw_tag)::value;
+        static const int sm86_planar_v2 = []() {
+            const char * v = std::getenv("GGML_CUDA_SM86_PLANAR_V2");
+            if (!v || v[0] == '\0') {
+                return 15; // bit1: k256 half-warp, bit2: small-N ksplit, bit4: med-N ksplit, bit8: unroll2 + k512 rpw2
+            }
+            return std::atoi(v);
+        }();
+        auto launch_sm86_unfused = [&](auto n_tag, auto nw_tag, auto rpw_tag, auto u2_tag) {
+            constexpr int  n   = decltype(n_tag)::value;
+            constexpr int  nw  = decltype(nw_tag)::value;
+            constexpr int  rpw = decltype(rpw_tag)::value;
+            constexpr bool u2  = decltype(u2_tag)::value;
             const int nblocks = (ne01 + nw * rpw - 1) / (nw * rpw);
             const dim3 grid(nblocks, (unsigned) nchannels_dst, (unsigned) ne3);
             const dim3 block(32, nw, 1);
             const ggml_cuda_kernel_launch_params lp(grid, block, 0, stream);
-            ggml_cuda_kernel_launch(mul_mat_vec_q8_0_sm86_planar_i4<n, nw, rpw>, lp,
+            ggml_cuda_kernel_launch(mul_mat_vec_q8_0_sm86_planar_i4<n, nw, rpw, u2>, lp,
+                src0->data, src1_q8_1_ptr, dst_d, (uint32_t) ne00, (uint32_t) ne01,
+                (uint32_t) stride_col_y, (uint32_t) stride_col_dst,
+                (uint32_t) stride_channel_y, (uint32_t) stride_channel_dst,
+                (uint32_t) s13, (uint32_t) s3);
+        };
+        auto launch_sm86_k256 = [&](auto n_tag, auto nw_tag, auto rphw_tag) {
+            constexpr int n    = decltype(n_tag)::value;
+            constexpr int nw   = decltype(nw_tag)::value;
+            constexpr int rphw = decltype(rphw_tag)::value;
+            const int rows_per_blk = nw * 2 * rphw;
+            const int nblocks = (ne01 + rows_per_blk - 1) / rows_per_blk;
+            const dim3 grid(nblocks, (unsigned) nchannels_dst, (unsigned) ne3);
+            const dim3 block(32, nw, 1);
+            const ggml_cuda_kernel_launch_params lp(grid, block, 0, stream);
+            ggml_cuda_kernel_launch(mul_mat_vec_q8_0_sm86_planar_i4_k256<n, nw, rphw>, lp,
+                src0->data, src1_q8_1_ptr, dst_d, (uint32_t) ne01,
+                (uint32_t) stride_col_y, (uint32_t) stride_col_dst,
+                (uint32_t) stride_channel_y, (uint32_t) stride_channel_dst,
+                (uint32_t) s13, (uint32_t) s3);
+        };
+        auto launch_sm86_ksplit = [&](auto n_tag, auto kw_tag) {
+            constexpr int n  = decltype(n_tag)::value;
+            constexpr int kw = decltype(kw_tag)::value;
+            const dim3 grid((unsigned) ne01, (unsigned) nchannels_dst, (unsigned) ne3);
+            const dim3 block(32, kw, 1);
+            const ggml_cuda_kernel_launch_params lp(grid, block, 0, stream);
+            ggml_cuda_kernel_launch(mul_mat_vec_q8_0_sm86_planar_i4_ksplit<n, kw>, lp,
                 src0->data, src1_q8_1_ptr, dst_d, (uint32_t) ne00, (uint32_t) ne01,
                 (uint32_t) stride_col_y, (uint32_t) stride_col_dst,
                 (uint32_t) stride_channel_y, (uint32_t) stride_channel_dst,
@@ -4488,10 +4523,31 @@ void ggml_cuda_mul_mat_vec_q(
                 (uint32_t) stride_channel_y, (uint32_t) stride_channel_dst,
                 (uint32_t) s13, (uint32_t) s3);
         };
+        auto launch_sm86_fused_ksplit = [&](auto n_tag, auto kw_tag) {
+            constexpr int n  = decltype(n_tag)::value;
+            constexpr int kw = decltype(kw_tag)::value;
+            const dim3 grid((unsigned) ne01, (unsigned) nchannels_dst, (unsigned) ne3);
+            const dim3 block(32, kw, 1);
+            const ggml_cuda_kernel_launch_params lp(grid, block, 0, stream);
+            ggml_cuda_kernel_launch(mul_mat_vec_q8_0_sm86_planar_i4_fused_ksplit<n, kw>, lp,
+                src0->data, src1_q8_1_ptr, fusion_local, dst_d, (uint32_t) ne00, (uint32_t) ne01,
+                (uint32_t) stride_col_y, (uint32_t) stride_col_dst,
+                (uint32_t) stride_channel_y, (uint32_t) stride_channel_dst,
+                (uint32_t) s13, (uint32_t) s3);
+        };
+        const int64_t nb_q8_sm86 = ne00 / QK8_0;
         auto dispatch_sm86 = [&](auto n_tag) {
             constexpr int n = decltype(n_tag)::value;
             if (fusion != nullptr) {
                 if constexpr (n <= 4) {
+                    if ((sm86_planar_v2 & 2) && ne01 <= 512 && nb_q8_sm86 >= 64) {
+                        if (nb_q8_sm86 >= 256) {
+                            launch_sm86_fused_ksplit(n_tag, std::integral_constant<int, 8>{});
+                        } else {
+                            launch_sm86_fused_ksplit(n_tag, std::integral_constant<int, 4>{});
+                        }
+                        return;
+                    }
                     if (ne01 >= 2048) {
                         launch_sm86_fused(n_tag, std::integral_constant<int, 4>{});
                     } else {
@@ -4500,12 +4556,34 @@ void ggml_cuda_mul_mat_vec_q(
                 }
                 return;
             }
+            if ((sm86_planar_v2 & 1) && nb_q8_sm86 == 8) {
+                launch_sm86_k256(n_tag, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
+                return;
+            }
+            if ((sm86_planar_v2 & 2) && ne01 <= 512 && nb_q8_sm86 >= 64) {
+                if (nb_q8_sm86 >= 256) {
+                    launch_sm86_ksplit(n_tag, std::integral_constant<int, 8>{});
+                } else {
+                    launch_sm86_ksplit(n_tag, std::integral_constant<int, 4>{});
+                }
+                return;
+            }
+            if ((sm86_planar_v2 & 4) && ne01 <= 2048 && nb_q8_sm86 >= 128) {
+                launch_sm86_ksplit(n_tag, std::integral_constant<int, 4>{});
+                return;
+            }
             if (ne01 < 1024) {
-                launch_sm86_unfused(n_tag, std::integral_constant<int, 2>{}, std::integral_constant<int, 1>{});
+                launch_sm86_unfused(n_tag, std::integral_constant<int, 2>{}, std::integral_constant<int, 1>{}, std::false_type{});
             } else if constexpr (n == 1) {
-                launch_sm86_unfused(n_tag, std::integral_constant<int, 4>{}, std::integral_constant<int, 1>{});
+                if ((sm86_planar_v2 & 8) && nb_q8_sm86 == 16) {
+                    launch_sm86_unfused(n_tag, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, std::false_type{});
+                } else if ((sm86_planar_v2 & 8) && nb_q8_sm86 >= 32) {
+                    launch_sm86_unfused(n_tag, std::integral_constant<int, 4>{}, std::integral_constant<int, 1>{}, std::true_type{});
+                } else {
+                    launch_sm86_unfused(n_tag, std::integral_constant<int, 4>{}, std::integral_constant<int, 1>{}, std::false_type{});
+                }
             } else {
-                launch_sm86_unfused(n_tag, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
+                launch_sm86_unfused(n_tag, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, std::false_type{});
             }
         };
         switch (ncols_dst) {
