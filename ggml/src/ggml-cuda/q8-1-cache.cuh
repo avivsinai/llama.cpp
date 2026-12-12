@@ -290,13 +290,15 @@ struct ggml_cuda_q8_1_cache {
         if (cudaStreamIsCapturing(stream, &status) == cudaSuccess && status != cudaStreamCaptureStatusNone) {
             return nullptr;
         }
-        ggml_cuda_set_device(device);
+        // Never cudaFree/reallocate a slot buffer at runtime: captured CUDA graphs
+        // bake s.buf device pointers directly into graph kernel arguments, so freeing
+        // a smaller slot during a later larger prompt causes UAF / illegal memory access
+        // when the captured graph replays. Allocate fixed MAX_CACHE_BYTES once per slot.
         if (s.buf != nullptr) {
-            CUDA_CHECK(cudaFree(s.buf));
-            s.buf = nullptr;
-            s.cap = 0;
+            return nullptr;
         }
-        const size_t alloc_bytes = nbytes < 65536 ? 65536 : nbytes;
+        ggml_cuda_set_device(device);
+        const size_t alloc_bytes = MAX_CACHE_BYTES;
         CUDA_CHECK(cudaMalloc(&s.buf, alloc_bytes));
         s.cap = alloc_bytes;
         pending_slot = pick;
@@ -343,12 +345,13 @@ struct ggml_cuda_q8_1_cache {
         return false;
     }
 
-    void prealloc_for_capture(int device, size_t min_slot_bytes = 65536) {
+    void prealloc_for_capture(int device, size_t min_slot_bytes = MAX_CACHE_BYTES) {
+        const size_t alloc_bytes = min_slot_bytes < MAX_CACHE_BYTES ? MAX_CACHE_BYTES : min_slot_bytes;
         for (int i = 0; i < NUM_SLOTS; ++i) {
             if (slots[i].buf == nullptr) {
                 ggml_cuda_set_device(device);
-                CUDA_CHECK(cudaMalloc(&slots[i].buf, min_slot_bytes));
-                slots[i].cap = min_slot_bytes;
+                CUDA_CHECK(cudaMalloc(&slots[i].buf, alloc_bytes));
+                slots[i].cap = alloc_bytes;
                 slots[i].valid = false;
             }
         }
