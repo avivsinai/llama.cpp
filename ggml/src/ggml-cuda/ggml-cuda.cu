@@ -4521,6 +4521,12 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 #endif // USE_CUDA_GRAPH
 
     if (use_cuda_graph && cuda_graph_update_required) {
+        if (ggml_cuda_q8_1_cache::enabled()) {
+            ggml_cuda_q8_1_cache * q8_cache = ggml_cuda_get_q8_1_cache(cuda_ctx);
+            if (q8_cache) {
+                q8_cache->prealloc_for_capture(cuda_ctx->device);
+            }
+        }
         // Start CUDA graph capture
         {
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);

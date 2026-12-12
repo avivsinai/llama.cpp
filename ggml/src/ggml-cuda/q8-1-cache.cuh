@@ -12,8 +12,12 @@
 // and intervening ffn_down_exps) AND fuses bit-exact Q8_1 emission directly into RMSNorm+MUL
 // and dsv4_hc_pre when ncols % MATRIX_ROW_PADDING == 0.
 struct ggml_cuda_q8_1_cache {
-    static constexpr size_t MAX_CACHE_BYTES = 256 * 1024;
-    static constexpr int    NUM_SLOTS       = 4;
+    static constexpr size_t MAX_CACHE_BYTES = 2 * 1024 * 1024;
+    static constexpr int    NUM_SLOTS       = 6;
+
+    static constexpr uint8_t FMT_ROW_Q8_1     = 0;
+    static constexpr uint8_t FMT_MMQ_FEW_Q8_1 = 1;
+    static constexpr uint8_t FMT_MMQ_Q8_1     = 2;
 
     struct slot_t {
         void *       buf          = nullptr;
@@ -30,6 +34,9 @@ struct ggml_cuda_q8_1_cache {
         int64_t      s3           = 0;
         int64_t      ne0_padded   = 0;
         int64_t      total_rows   = 0;
+        int          ds_layout    = 0;
+        uint8_t      fmt          = FMT_ROW_Q8_1;
+        bool         fp4_order    = false;
         bool         is_contig    = false;
         int64_t      producer_gen = -1;
         uint64_t     lru          = 0;
@@ -78,6 +85,17 @@ struct ggml_cuda_q8_1_cache {
             return true;
         }();
         return val;
+    }
+
+    static bool mmq_cache_enabled() {
+        static const bool val = []() {
+            const char * env = std::getenv("GGML_CUDA_MMQ_Q8_1_CACHE");
+            if (env != nullptr) {
+                return std::atoi(env) != 0;
+            }
+            return true;
+        }();
+        return val && enabled();
     }
 
     void free_all(int device) {
@@ -158,12 +176,39 @@ struct ggml_cuda_q8_1_cache {
         if (fk == nullptr || ggml_op_is_empty(fk->op)) {
             return;
         }
+        if (fk->data == nullptr || ggml_nbytes(fk) == 0 || !ggml_is_contiguous(fk) ||
+            fk->op == GGML_OP_CPY || fk->op == GGML_OP_SET_ROWS || fk->op == GGML_OP_CONT) {
+            for (int i = 0; i < NUM_SLOTS; ++i) {
+                if (slots[i].valid && slots[i].producer_gen != gen) {
+                    slots[i].valid = false;
+                }
+            }
+            moe_sort_valid = false;
+            moe_sort_ids = nullptr;
+            moe_sort_ids_data = nullptr;
+            return;
+        }
+        const uintptr_t b0 = (uintptr_t) fk->data;
+        const uintptr_t b1 = b0 + ggml_nbytes(fk);
         for (int i = 0; i < NUM_SLOTS; ++i) {
-            if (slots[i].valid && slots[i].producer_gen == gen && fk->data == slots[i].src_data) {
-                return;
+            if (!slots[i].valid || slots[i].producer_gen == gen) {
+                continue;
+            }
+            const uintptr_t a0 = (uintptr_t) slots[i].src_data;
+            const uintptr_t a1 = a0 + slots[i].src_nbytes;
+            if (a0 < b1 && b0 < a1) {
+                slots[i].valid = false;
             }
         }
-        invalidate_for_node(fk);
+        if (moe_sort_valid) {
+            const uintptr_t m0 = (uintptr_t) moe_sort_ids_data;
+            const uintptr_t m1 = m0 + moe_sort_ids_nbytes;
+            if (m0 < b1 && b0 < m1) {
+                moe_sort_valid = false;
+                moe_sort_ids = nullptr;
+                moe_sort_ids_data = nullptr;
+            }
+        }
     }
 
     static bool tensor_strides_contig(const ggml_tensor * t, int64_t s1, int64_t s2, int64_t s3) {
@@ -184,7 +229,7 @@ struct ggml_cuda_q8_1_cache {
         const int64_t q_rows = src1->ne[1] * src1->ne[2] * src1->ne[3];
         for (int i = 0; i < NUM_SLOTS; ++i) {
             slot_t & s = slots[i];
-            if (!s.valid || s.buf == nullptr ||
+            if (!s.valid || s.buf == nullptr || s.fmt != FMT_ROW_Q8_1 ||
                 s.src_data != src1->data || s.src_type != src1->type) {
                 continue;
             }
@@ -258,7 +303,63 @@ struct ggml_cuda_q8_1_cache {
         return s.buf;
     }
 
-    void record(const ggml_tensor * src1, int64_t s11, int64_t s12, int64_t s13, int64_t ne10_padded) {
+    bool matches_mmq_few(const ggml_tensor * src1, int64_t s11, int64_t s12, int64_t s13,
+                         int ds_layout, bool fp4_order, size_t needed_bytes) {
+        for (int i = 0; i < NUM_SLOTS; ++i) {
+            slot_t & s = slots[i];
+            if (!s.valid || s.buf == nullptr || s.fmt != FMT_MMQ_FEW_Q8_1 ||
+                s.cap < needed_bytes || s.ds_layout != ds_layout || s.fp4_order != fp4_order ||
+                s.src_data != src1->data || s.src_type != src1->type) {
+                continue;
+            }
+            if (s.ne0 == src1->ne[0] && s.ne1 == src1->ne[1] &&
+                s.ne2 == src1->ne[2] && s.ne3 == src1->ne[3] &&
+                s.s1 == s11 && s.s2 == s12 && s.s3 == s13) {
+                s.lru = ++lru_clock;
+                buf = s.buf;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool matches_mmq(const ggml_tensor * src1, int64_t s11, int64_t s12, int64_t s13,
+                     int64_t ne10_padded, int ds_layout, size_t needed_bytes) {
+        for (int i = 0; i < NUM_SLOTS; ++i) {
+            slot_t & s = slots[i];
+            if (!s.valid || s.buf == nullptr || s.fmt != FMT_MMQ_Q8_1 ||
+                s.cap < needed_bytes || s.ds_layout != ds_layout || s.ne0_padded != ne10_padded ||
+                s.src_data != src1->data || s.src_type != src1->type) {
+                continue;
+            }
+            if (s.ne0 == src1->ne[0] && s.ne1 == src1->ne[1] &&
+                s.ne2 == src1->ne[2] && s.ne3 == src1->ne[3] &&
+                s.s1 == s11 && s.s2 == s12 && s.s3 == s13) {
+                s.lru = ++lru_clock;
+                buf = s.buf;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void prealloc_for_capture(int device, size_t min_slot_bytes = 65536) {
+        for (int i = 0; i < NUM_SLOTS; ++i) {
+            if (slots[i].buf == nullptr) {
+                ggml_cuda_set_device(device);
+                CUDA_CHECK(cudaMalloc(&slots[i].buf, min_slot_bytes));
+                slots[i].cap = min_slot_bytes;
+                slots[i].valid = false;
+            }
+        }
+        if (moe_sort_buf == nullptr) {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaMalloc(&moe_sort_buf, MOE_SORT_MAX_SLOTS * sizeof(uint32_t)));
+        }
+    }
+
+    void record(const ggml_tensor * src1, int64_t s11, int64_t s12, int64_t s13, int64_t ne10_padded,
+                uint8_t fmt = FMT_ROW_Q8_1, int ds_layout = 0, bool fp4_order = false) {
         slot_t & s   = slots[pending_slot];
         s.src_data     = src1->data;
         s.src_nbytes   = ggml_nbytes(src1);
@@ -272,6 +373,9 @@ struct ggml_cuda_q8_1_cache {
         s.s3           = s13;
         s.ne0_padded   = ne10_padded;
         s.total_rows   = src1->ne[1] * src1->ne[2] * src1->ne[3];
+        s.ds_layout    = ds_layout;
+        s.fmt          = fmt;
+        s.fp4_order    = fp4_order;
         s.is_contig    = tensor_strides_contig(src1, s11, s12, s13);
         s.producer_gen = gen;
         s.lru          = ++lru_clock;
@@ -280,14 +384,15 @@ struct ggml_cuda_q8_1_cache {
     }
 
     uint32_t * ensure_moe_sort(int device, cudaStream_t stream) {
+        if (moe_sort_buf != nullptr) {
+            return moe_sort_buf;
+        }
         cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(stream, &status) == cudaSuccess && status != cudaStreamCaptureStatusNone) {
             return nullptr;
         }
-        if (moe_sort_buf == nullptr) {
-            ggml_cuda_set_device(device);
-            CUDA_CHECK(cudaMalloc(&moe_sort_buf, MOE_SORT_MAX_SLOTS * sizeof(uint32_t)));
-        }
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaMalloc(&moe_sort_buf, MOE_SORT_MAX_SLOTS * sizeof(uint32_t)));
         return moe_sort_buf;
     }
 
