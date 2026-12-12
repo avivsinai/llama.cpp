@@ -3414,6 +3414,78 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+    // Fused shared-expert gate dot + epilogue + DSV4_HC_POST + RMS_NORM + MUL (+ Q8_1 cache fill)
+    // Eliminates 39 k_shexp_gate_sigmoid_mul_add_f32 launches/tok + intermediate F32 round-trip.
+    if (node->op == GGML_OP_MUL_MAT && node->type == GGML_TYPE_F32 &&
+        node->ne[0] == 1 && node->ne[1] <= 8 && node->ne[2] == 1 && node->ne[3] == 1) {
+        if (i + 9 <= cgraph->n_nodes &&
+            cgraph->nodes[i + 1]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i + 1]) == GGML_UNARY_OP_SIGMOID &&
+            cgraph->nodes[i + 1]->src[0] == node &&
+            cgraph->nodes[i + 4]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i + 4]) == GGML_UNARY_OP_SIGMOID &&
+            cgraph->nodes[i + 5]->op == GGML_OP_SCALE && cgraph->nodes[i + 5]->src[0] == cgraph->nodes[i + 4] &&
+            cgraph->nodes[i + 6]->op == GGML_OP_DSV4_HC_POST &&
+            cgraph->nodes[i + 6]->src[0] == cgraph->nodes[i + 3] && cgraph->nodes[i + 6]->src[2] == cgraph->nodes[i + 5] &&
+            cgraph->nodes[i + 7]->op == GGML_OP_RMS_NORM && cgraph->nodes[i + 8]->op == GGML_OP_MUL) {
+            static constexpr ggml_op ops9[9] = {
+                GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD,
+                GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL
+            };
+            const int outs[2] = { i + 6, i + 8 };
+            const ggml_tensor * sig_n   = cgraph->nodes[i + 1];
+            const ggml_tensor * mul_n   = cgraph->nodes[i + 2];
+            const ggml_tensor * add_n   = cgraph->nodes[i + 3];
+            const ggml_tensor * shexp   = (mul_n->src[0] == sig_n) ? mul_n->src[1] : (mul_n->src[1] == sig_n ? mul_n->src[0] : nullptr);
+            const ggml_tensor * moe_out = (add_n->src[0] == mul_n) ? add_n->src[1] : (add_n->src[1] == mul_n ? add_n->src[0] : nullptr);
+            if (shexp && moe_out &&
+                shexp != sig_n && shexp != node && moe_out != mul_n && moe_out != sig_n && moe_out != node &&
+                ggml_can_fuse_subgraph(cgraph, i, 9, ops9, outs, 2) &&
+                ggml_cuda_dsv4_hc_post_rms_norm_mul_shexp_eligible(
+                    node->src[0], node->src[1], moe_out, shexp,
+                    cgraph->nodes[i + 6], cgraph->nodes[i + 7], cgraph->nodes[i + 8],
+                    nullptr, cgraph->nodes[i + 5])) {
+                ggml_cuda_op_dsv4_hc_post_rms_norm_mul_shexp(*cuda_ctx,
+                    node->src[0], node->src[1], moe_out, shexp,
+                    cgraph->nodes[i + 6], cgraph->nodes[i + 7], cgraph->nodes[i + 8],
+                    nullptr, cgraph->nodes[i + 5]);
+                return 8;
+            }
+        }
+        if (i + 10 <= cgraph->n_nodes &&
+            cgraph->nodes[i + 1]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i + 1]) == GGML_UNARY_OP_SIGMOID &&
+            cgraph->nodes[i + 1]->src[0] == node &&
+            cgraph->nodes[i + 4]->op == GGML_OP_SCALE &&
+            cgraph->nodes[i + 5]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i + 5]) == GGML_UNARY_OP_SIGMOID &&
+            cgraph->nodes[i + 5]->src[0] == cgraph->nodes[i + 4] &&
+            cgraph->nodes[i + 6]->op == GGML_OP_SCALE && cgraph->nodes[i + 6]->src[0] == cgraph->nodes[i + 5] &&
+            cgraph->nodes[i + 7]->op == GGML_OP_DSV4_HC_POST &&
+            cgraph->nodes[i + 7]->src[0] == cgraph->nodes[i + 3] && cgraph->nodes[i + 7]->src[2] == cgraph->nodes[i + 6] &&
+            cgraph->nodes[i + 8]->op == GGML_OP_RMS_NORM && cgraph->nodes[i + 9]->op == GGML_OP_MUL) {
+            static constexpr ggml_op ops10[10] = {
+                GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD,
+                GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL
+            };
+            const int outs[2] = { i + 7, i + 9 };
+            const ggml_tensor * sig_n   = cgraph->nodes[i + 1];
+            const ggml_tensor * mul_n   = cgraph->nodes[i + 2];
+            const ggml_tensor * add_n   = cgraph->nodes[i + 3];
+            const ggml_tensor * shexp   = (mul_n->src[0] == sig_n) ? mul_n->src[1] : (mul_n->src[1] == sig_n ? mul_n->src[0] : nullptr);
+            const ggml_tensor * moe_out = (add_n->src[0] == mul_n) ? add_n->src[1] : (add_n->src[1] == mul_n ? add_n->src[0] : nullptr);
+            if (shexp && moe_out &&
+                shexp != sig_n && shexp != node && moe_out != mul_n && moe_out != sig_n && moe_out != node &&
+                ggml_can_fuse_subgraph(cgraph, i, 10, ops10, outs, 2) &&
+                ggml_cuda_dsv4_hc_post_rms_norm_mul_shexp_eligible(
+                    node->src[0], node->src[1], moe_out, shexp,
+                    cgraph->nodes[i + 7], cgraph->nodes[i + 8], cgraph->nodes[i + 9],
+                    cgraph->nodes[i + 4], cgraph->nodes[i + 6])) {
+                ggml_cuda_op_dsv4_hc_post_rms_norm_mul_shexp(*cuda_ctx,
+                    node->src[0], node->src[1], moe_out, shexp,
+                    cgraph->nodes[i + 7], cgraph->nodes[i + 8], cgraph->nodes[i + 9],
+                    cgraph->nodes[i + 4], cgraph->nodes[i + 6]);
+                return 9;
+            }
+        }
+    }
+
     // Fused shared-expert gate dot + epilogue: moe_out + ffn_shexp * sigmoid(dot(ffn_gate_inp_shexp, cur))
     // ({MUL_MAT(ne0=1), UNARY(SIGMOID), MUL, ADD})
     if (node->op == GGML_OP_MUL_MAT && node->type == GGML_TYPE_F32 &&
@@ -3797,6 +3869,70 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             add_alloc_deps(i, i + 2);
             i += 2;
             continue;
+        }
+        if (i + 8 < cgraph->n_nodes &&
+            cgraph->nodes[i]->op == GGML_OP_MUL_MAT && cgraph->nodes[i]->type == GGML_TYPE_F32 &&
+            cgraph->nodes[i]->ne[0] == 1 && cgraph->nodes[i]->ne[1] <= 8 && cgraph->nodes[i]->ne[2] == 1 && cgraph->nodes[i]->ne[3] == 1 &&
+            cgraph->nodes[i + 1]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i + 1]) == GGML_UNARY_OP_SIGMOID &&
+            cgraph->nodes[i + 1]->src[0] == cgraph->nodes[i] &&
+            cgraph->nodes[i + 4]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i + 4]) == GGML_UNARY_OP_SIGMOID &&
+            cgraph->nodes[i + 5]->op == GGML_OP_SCALE && cgraph->nodes[i + 5]->src[0] == cgraph->nodes[i + 4] &&
+            cgraph->nodes[i + 6]->op == GGML_OP_DSV4_HC_POST &&
+            cgraph->nodes[i + 6]->src[0] == cgraph->nodes[i + 3] && cgraph->nodes[i + 6]->src[2] == cgraph->nodes[i + 5] &&
+            cgraph->nodes[i + 7]->op == GGML_OP_RMS_NORM && cgraph->nodes[i + 8]->op == GGML_OP_MUL) {
+            static constexpr ggml_op ops9[9] = {
+                GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD,
+                GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL
+            };
+            const int outs[2] = { i + 6, i + 8 };
+            const ggml_tensor * sig_n   = cgraph->nodes[i + 1];
+            const ggml_tensor * mul_n   = cgraph->nodes[i + 2];
+            const ggml_tensor * add_n   = cgraph->nodes[i + 3];
+            const ggml_tensor * shexp   = (mul_n->src[0] == sig_n) ? mul_n->src[1] : (mul_n->src[1] == sig_n ? mul_n->src[0] : nullptr);
+            const ggml_tensor * moe_out = (add_n->src[0] == mul_n) ? add_n->src[1] : (add_n->src[1] == mul_n ? add_n->src[0] : nullptr);
+            if (shexp && moe_out &&
+                ggml_can_fuse_subgraph(cgraph, i, 9, ops9, outs, 2) &&
+                ggml_cuda_dsv4_hc_post_rms_norm_mul_shexp_eligible(
+                    cgraph->nodes[i]->src[0], cgraph->nodes[i]->src[1], moe_out, shexp,
+                    cgraph->nodes[i + 6], cgraph->nodes[i + 7], cgraph->nodes[i + 8],
+                    nullptr, cgraph->nodes[i + 5])) {
+                add_alloc_deps(i, i + 8);
+                i += 8;
+                continue;
+            }
+        }
+        if (i + 9 < cgraph->n_nodes &&
+            cgraph->nodes[i]->op == GGML_OP_MUL_MAT && cgraph->nodes[i]->type == GGML_TYPE_F32 &&
+            cgraph->nodes[i]->ne[0] == 1 && cgraph->nodes[i]->ne[1] <= 8 && cgraph->nodes[i]->ne[2] == 1 && cgraph->nodes[i]->ne[3] == 1 &&
+            cgraph->nodes[i + 1]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i + 1]) == GGML_UNARY_OP_SIGMOID &&
+            cgraph->nodes[i + 1]->src[0] == cgraph->nodes[i] &&
+            cgraph->nodes[i + 4]->op == GGML_OP_SCALE &&
+            cgraph->nodes[i + 5]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i + 5]) == GGML_UNARY_OP_SIGMOID &&
+            cgraph->nodes[i + 5]->src[0] == cgraph->nodes[i + 4] &&
+            cgraph->nodes[i + 6]->op == GGML_OP_SCALE && cgraph->nodes[i + 6]->src[0] == cgraph->nodes[i + 5] &&
+            cgraph->nodes[i + 7]->op == GGML_OP_DSV4_HC_POST &&
+            cgraph->nodes[i + 7]->src[0] == cgraph->nodes[i + 3] && cgraph->nodes[i + 7]->src[2] == cgraph->nodes[i + 6] &&
+            cgraph->nodes[i + 8]->op == GGML_OP_RMS_NORM && cgraph->nodes[i + 9]->op == GGML_OP_MUL) {
+            static constexpr ggml_op ops10[10] = {
+                GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD,
+                GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL
+            };
+            const int outs[2] = { i + 7, i + 9 };
+            const ggml_tensor * sig_n   = cgraph->nodes[i + 1];
+            const ggml_tensor * mul_n   = cgraph->nodes[i + 2];
+            const ggml_tensor * add_n   = cgraph->nodes[i + 3];
+            const ggml_tensor * shexp   = (mul_n->src[0] == sig_n) ? mul_n->src[1] : (mul_n->src[1] == sig_n ? mul_n->src[0] : nullptr);
+            const ggml_tensor * moe_out = (add_n->src[0] == mul_n) ? add_n->src[1] : (add_n->src[1] == mul_n ? add_n->src[0] : nullptr);
+            if (shexp && moe_out &&
+                ggml_can_fuse_subgraph(cgraph, i, 10, ops10, outs, 2) &&
+                ggml_cuda_dsv4_hc_post_rms_norm_mul_shexp_eligible(
+                    cgraph->nodes[i]->src[0], cgraph->nodes[i]->src[1], moe_out, shexp,
+                    cgraph->nodes[i + 7], cgraph->nodes[i + 8], cgraph->nodes[i + 9],
+                    cgraph->nodes[i + 4], cgraph->nodes[i + 6])) {
+                add_alloc_deps(i, i + 9);
+                i += 9;
+                continue;
+            }
         }
         if (i + 3 < cgraph->n_nodes &&
             cgraph->nodes[i]->op == GGML_OP_MUL_MAT && cgraph->nodes[i]->type == GGML_TYPE_F32 &&

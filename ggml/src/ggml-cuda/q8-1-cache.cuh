@@ -157,12 +157,50 @@ struct ggml_cuda_q8_1_cache {
         }
     }
 
+    static bool precise_inv_enabled() {
+        static const bool val = []() {
+            const char * env = std::getenv("GGML_CUDA_Q8_1_PRECISE_INV");
+            if (env != nullptr) {
+                return std::atoi(env) != 0;
+            }
+            return true;
+        }();
+        return val;
+    }
+
+    static bool resolve_write_range(const ggml_tensor * t, const void *& ptr, size_t & nbytes) {
+        if (t == nullptr) {
+            return false;
+        }
+        // GGML_OP_CPY writes into src[1]; other ops write into t (or its view_src backing buffer).
+        const ggml_tensor * w = (t->op == GGML_OP_CPY && t->src[1] != nullptr) ? t->src[1] : t;
+        while (w->view_src != nullptr) {
+            w = w->view_src;
+        }
+        if (w->data == nullptr || ggml_nbytes(w) == 0 || !ggml_is_contiguous(w)) {
+            return false;
+        }
+        ptr    = w->data;
+        nbytes = ggml_nbytes(w);
+        return true;
+    }
+
     void invalidate_for_node(const ggml_tensor * node) {
         if (node == nullptr) {
             return;
         }
         // Metadata-only views/reshapes/permutes do not modify device memory.
         if (ggml_op_is_empty(node->op)) {
+            return;
+        }
+        if (precise_inv_enabled()) {
+            const void * wptr = nullptr;
+            size_t wnbytes = 0;
+            if (resolve_write_range(node, wptr, wnbytes)) {
+                invalidate_if_overlaps(wptr, wnbytes, true);
+                return;
+            }
+            invalidate();
             return;
         }
         if (node->op == GGML_OP_CPY || node->op == GGML_OP_SET_ROWS || node->op == GGML_OP_CONT) {
@@ -176,8 +214,18 @@ struct ggml_cuda_q8_1_cache {
         if (fk == nullptr || ggml_op_is_empty(fk->op)) {
             return;
         }
-        if (fk->data == nullptr || ggml_nbytes(fk) == 0 || !ggml_is_contiguous(fk) ||
-            fk->op == GGML_OP_CPY || fk->op == GGML_OP_SET_ROWS || fk->op == GGML_OP_CONT) {
+        const void * wptr = nullptr;
+        size_t wnbytes = 0;
+        bool has_range = false;
+        if (precise_inv_enabled()) {
+            has_range = resolve_write_range(fk, wptr, wnbytes);
+        } else if (fk->data != nullptr && ggml_nbytes(fk) > 0 && ggml_is_contiguous(fk) &&
+                   fk->op != GGML_OP_CPY && fk->op != GGML_OP_SET_ROWS && fk->op != GGML_OP_CONT) {
+            wptr = fk->data;
+            wnbytes = ggml_nbytes(fk);
+            has_range = true;
+        }
+        if (!has_range) {
             for (int i = 0; i < NUM_SLOTS; ++i) {
                 if (slots[i].valid && slots[i].producer_gen != gen) {
                     slots[i].valid = false;
@@ -188,8 +236,8 @@ struct ggml_cuda_q8_1_cache {
             moe_sort_ids_data = nullptr;
             return;
         }
-        const uintptr_t b0 = (uintptr_t) fk->data;
-        const uintptr_t b1 = b0 + ggml_nbytes(fk);
+        const uintptr_t b0 = (uintptr_t) wptr;
+        const uintptr_t b1 = b0 + wnbytes;
         for (int i = 0; i < NUM_SLOTS; ++i) {
             if (!slots[i].valid || slots[i].producer_gen == gen) {
                 continue;

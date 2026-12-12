@@ -2200,7 +2200,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 void llama_model_base::load_tensors_output_shards(const llama_model_loader & ml) try {
     const char * env = std::getenv("LLAMA_CUDA_SHARD_OUTPUT");
     if (!env || std::strcmp(env, "1") != 0 || arch != LLM_ARCH_QWEN4EXP || params.split_mode != LLAMA_SPLIT_MODE_LAYER ||
-            n_devices() < 2 || !output || !output->buffer || output->view_src || output->type != GGML_TYPE_Q6_K ||
+            n_devices() < 2 || !output || !output->buffer || output->view_src ||
+            (output->type != GGML_TYPE_Q6_K && output->type != GGML_TYPE_Q8_0) ||
             std::strcmp(output->name, "output.weight") != 0 || !ml.get_weight(output->name) ||
             !ggml_is_matrix(output) || !ggml_is_contiguous(output) || output->ne[0] != 2048 || output->ne[1] != vocab.n_tokens()) {
         return;
