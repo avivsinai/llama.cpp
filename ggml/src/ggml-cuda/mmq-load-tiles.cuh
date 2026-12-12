@@ -607,20 +607,35 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
             i = min(i, i_max);
         }
         const int * r_qs = ((const int *) planar_row_ptr(i)) + kb0 * QI8_0;
+        if constexpr (MMQ_TILE_NE_K == 32) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 500
-        const int q0 = __ldg(r_qs + 0             + txi);
-        const int q1 = __ldg(r_qs + MMQ_TILE_NE_K + txi);
+            const int2 q01 = __ldg(((const int2 *) r_qs) + txi);
 #else
-        const int q0 = r_qs[0             + txi];
-        const int q1 = r_qs[MMQ_TILE_NE_K + txi];
+            const int2 q01 = ((const int2 *) r_qs)[txi];
 #endif
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-        x_qs[i*sram_stride + 0             + txi] = q0;
-        x_qs[i*sram_stride + MMQ_TILE_NE_K + txi] = q1;
+            x_qs[i*sram_stride + 2*txi + 0] = q01.x;
+            x_qs[i*sram_stride + 2*txi + 1] = q01.y;
 #else
-        x_qs[i*(2*MMQ_TILE_NE_K + 1) + 0             + txi] = q0;
-        x_qs[i*(2*MMQ_TILE_NE_K + 1) + MMQ_TILE_NE_K + txi] = q1;
+            x_qs[i*(2*MMQ_TILE_NE_K + 1) + 2*txi + 0] = q01.x;
+            x_qs[i*(2*MMQ_TILE_NE_K + 1) + 2*txi + 1] = q01.y;
 #endif
+        } else {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 500
+            const int q0 = __ldg(r_qs + 0             + txi);
+            const int q1 = __ldg(r_qs + MMQ_TILE_NE_K + txi);
+#else
+            const int q0 = r_qs[0             + txi];
+            const int q1 = r_qs[MMQ_TILE_NE_K + txi];
+#endif
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+            x_qs[i*sram_stride + 0             + txi] = q0;
+            x_qs[i*sram_stride + MMQ_TILE_NE_K + txi] = q1;
+#else
+            x_qs[i*(2*MMQ_TILE_NE_K + 1) + 0             + txi] = q0;
+            x_qs[i*(2*MMQ_TILE_NE_K + 1) + MMQ_TILE_NE_K + txi] = q1;
+#endif
+        }
     }
 
     constexpr int blocks_per_tile_x_row = 2*MMQ_TILE_NE_K / QI8_0;

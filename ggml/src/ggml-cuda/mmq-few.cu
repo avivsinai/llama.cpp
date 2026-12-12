@@ -2,6 +2,7 @@
 #include "cp-async.cuh"
 #include "mma.cuh"
 #include "mmvq.cuh"
+#include "planar-q6k.cuh"
 #include "q8-1-cache.cuh"
 #include "quantize.cuh"
 #include "vecdotq.cuh"
@@ -453,6 +454,30 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq4_xs(const char * const
     mmq_few_add_scaled(sum, d, sum_d);
 }
 
+// Planar Q8_0: per-row [qs: nunits*256B][d: nunits*16B] copied into SMEM as
+// [qs: nunits_stage*256B][d: nunits_stage*16B] (all 16-byte aligned, single LDS.32).
+template <int ncg>
+static __device__ __forceinline__ void mmq_few_vec_dot_q8_0_planar(
+        const char * const (&x_qs)[2], const char * const (&x_d)[2],
+        const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
+    const int t = threadIdx.x % 4;
+
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        int   lo[2];
+        int   hi[2];
+        float d[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int * qs = (const int *) (x_qs[r] + 32*s);
+            lo[r] = qs[t];
+            hi[r] = qs[4 + t];
+            d[r]  = __half2float(((const half *) x_d[r])[s]);
+        }
+        mmq_few_mma_add<GGML_TYPE_Q8_0>(lo, hi, d, yf, s, sum);
+    }
+}
+
 // Q8_0 and IQ4_NL have a block with its own scale per 32 values.
 template <ggml_type type, int ncg>
 static __device__ __forceinline__ void mmq_few_vec_dot_q8_0_iq4_nl(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
@@ -683,7 +708,7 @@ static __device__ __forceinline__ void mmq_few_vec_dot(const char * const (&x)[2
 
 // has_ids: MUL_MAT_ID, blockIdx.y is a pair of quantize_mmq_few_id_q8_1, its expert is the src0 channel and dst dims 1 and 2 are slot and token.
 // fp4: NVFP4 src0 with 4-bit src1, which has a scale per column in y_scale. x_scale is an optional scale of all of src0 (NVFP4, F8_E4M3).
-template <ggml_type type, int ncg, int nmt, bool has_ids, bool fp4>
+template <ggml_type type, int ncg, int nmt, bool has_ids, bool fp4, bool planar_q8 = false>
 __launch_bounds__(MMQ_FEW_NWARPS*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_q_few(
         const char * x, const int4 * y_ptr, const float * y_scale, const float * x_scale, float * dst,
@@ -696,6 +721,7 @@ static __global__ void mul_mat_q_few(
     static_assert(warp_size == WARP_SIZE, "unsupported warp size");
     static_assert(!has_ids || (ncg == 1 && nmt == 1), "unsupported MUL_MAT_ID config");
     static_assert(!fp4 || (type == GGML_TYPE_NVFP4 && !has_ids), "4-bit src1 is only supported for NVFP4 MUL_MAT");
+    static_assert(!planar_q8 || (type == GGML_TYPE_Q8_0 && !has_ids && !fp4), "planar_q8 is only supported for Q8_0 MUL_MAT");
     static_assert(type != GGML_TYPE_F8_E4M3 || !has_ids, "F8_E4M3 is only supported for MUL_MAT");
 
     constexpr bool f16_y = type == GGML_TYPE_F8_E4M3; // FP16 src1
@@ -753,14 +779,23 @@ static __global__ void mul_mat_q_few(
             const int ic = c % nchunks;
             if (ncopies % warp_size == 0 || c < ncopies) {
                 const int row = min(row0 + i, nrows_x - 1);
-                const char * src = x + int64_t(row)*stride_row_x + int64_t(iu0)*unit_size;
-                if constexpr (unaligned) {
-                    const int off = (uintptr_t) src % 16;
-                    if (16*ic < off + nunits_stage*unit_size) {
-                        cp_async_cg_16<0>(dst_stage + i*sram_stride + 16*ic, src - off + 16*ic);
-                    }
+                if constexpr (planar_q8) {
+                    const char * row_base = x + int64_t(row)*stride_row_x;
+                    constexpr int qs_chunks = nunits_stage*16;
+                    const char * src_ptr = (ic < qs_chunks)
+                        ? (row_base + int64_t(iu0)*256 + 16*ic)
+                        : (row_base + int64_t(nunits)*256 + int64_t(iu0)*16 + 16*(ic - qs_chunks));
+                    cp_async_cg_16<0>(dst_stage + i*sram_stride + 16*ic, src_ptr);
                 } else {
-                    cp_async_cg_16<0>(dst_stage + i*sram_stride + 16*ic, src + 16*ic);
+                    const char * src = x + int64_t(row)*stride_row_x + int64_t(iu0)*unit_size;
+                    if constexpr (unaligned) {
+                        const int off = (uintptr_t) src % 16;
+                        if (16*ic < off + nunits_stage*unit_size) {
+                            cp_async_cg_16<0>(dst_stage + i*sram_stride + 16*ic, src - off + 16*ic);
+                        }
+                    } else {
+                        cp_async_cg_16<0>(dst_stage + i*sram_stride + 16*ic, src + 16*ic);
+                    }
                 }
             }
         }
@@ -846,16 +881,28 @@ static __global__ void mul_mat_q_few(
         for (int k = 0; k < nunits_stage; ++k) {
 #pragma unroll
             for (int m = 0; m < nmt; ++m) {
-                const char * const xr[2] = {
-                    xs + (MMQ_FEW_NROWS*m + threadIdx.x/4 + 0)*sram_stride + (off_row[2*m + 0] + off_stage) % 16 + k*unit_size,
-                    xs + (MMQ_FEW_NROWS*m + threadIdx.x/4 + 8)*sram_stride + (off_row[2*m + 1] + off_stage) % 16 + k*unit_size,
-                };
-                if constexpr (fp4) {
-                    mmq_few_vec_dot_nvfp4_fp4<ncg>(xr, yf[k], sum[m]);
-                } else if constexpr (f16_y) {
-                    mmq_few_vec_dot_f8<ncg>(xr, yf[k], sum[m]);
+                if constexpr (planar_q8) {
+                    const char * const xr_qs[2] = {
+                        xs + (MMQ_FEW_NROWS*m + threadIdx.x/4 + 0)*sram_stride + k*256,
+                        xs + (MMQ_FEW_NROWS*m + threadIdx.x/4 + 8)*sram_stride + k*256,
+                    };
+                    const char * const xr_d[2] = {
+                        xs + (MMQ_FEW_NROWS*m + threadIdx.x/4 + 0)*sram_stride + nunits_stage*256 + k*16,
+                        xs + (MMQ_FEW_NROWS*m + threadIdx.x/4 + 8)*sram_stride + nunits_stage*256 + k*16,
+                    };
+                    mmq_few_vec_dot_q8_0_planar<ncg>(xr_qs, xr_d, yf[k], sum[m]);
                 } else {
-                    mmq_few_vec_dot<type, ncg>(xr, yf[k], sum[m]);
+                    const char * const xr[2] = {
+                        xs + (MMQ_FEW_NROWS*m + threadIdx.x/4 + 0)*sram_stride + (off_row[2*m + 0] + off_stage) % 16 + k*unit_size,
+                        xs + (MMQ_FEW_NROWS*m + threadIdx.x/4 + 8)*sram_stride + (off_row[2*m + 1] + off_stage) % 16 + k*unit_size,
+                    };
+                    if constexpr (fp4) {
+                        mmq_few_vec_dot_nvfp4_fp4<ncg>(xr, yf[k], sum[m]);
+                    } else if constexpr (f16_y) {
+                        mmq_few_vec_dot_f8<ncg>(xr, yf[k], sum[m]);
+                    } else {
+                        mmq_few_vec_dot<type, ncg>(xr, yf[k], sum[m]);
+                    }
                 }
             }
             if (has_next) {
@@ -1291,7 +1338,7 @@ static bool mmq_few_is_constant(const ggml_tensor * src0) {
 }
 
 // MUL_MAT_ID: grid y is the pairs, the kernel takes the expert from the pair and does not use the channel and sample ratios.
-template <ggml_type type, int ncg, int nmt, bool has_ids = false, bool fp4 = false>
+template <ggml_type type, int ncg, int nmt, bool has_ids = false, bool fp4 = false, bool planar_q8 = false>
 static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const int4 * src1_q, const float * y_scale, const float * x_scale, cudaStream_t stream, const int * pairs = nullptr, const int npairs_max = 0) {
     GGML_TENSOR_BINARY_OP_LOCALS;
@@ -1301,7 +1348,7 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
 
     const int warp_size     = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
     const int nbytes_shared = mmq_few_nbytes_shared(type, ncg, nmt, fp4);
-    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_few<type, ncg, nmt, has_ids, fp4>), nbytes_shared);
+    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_few<type, ncg, nmt, has_ids, fp4, planar_q8>), nbytes_shared);
 
     const bool x_is_constant = mmq_few_is_constant(src0);
 
@@ -1309,7 +1356,7 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
     const dim3 block_nums((ne01 + nrows_blk - 1) / nrows_blk, has_ids ? npairs_max : ne12, ne13);
     const dim3 block_dims(warp_size, MMQ_FEW_NWARPS, 1);
     const ggml_cuda_kernel_launch_params params(block_nums, block_dims, nbytes_shared, stream);
-    ggml_cuda_kernel_launch(mul_mat_q_few<type, ncg, nmt, has_ids, fp4>, params,
+    ggml_cuda_kernel_launch(mul_mat_q_few<type, ncg, nmt, has_ids, fp4, planar_q8>, params,
         (const char *) src0->data, src1_q, y_scale, x_scale, (float *) dst->data,
         nunits, (int) ne01, (int) ne1, (int64_t) nb01, (int) (nb1/sizeof(float)),
         (int) (ne12/ne02), (int64_t) nb02, (int) (nb2/sizeof(float)),
@@ -1339,11 +1386,11 @@ static void launch_mul_mat_q_few_tall(const ggml_tensor * src0, const ggml_tenso
     launch_mul_mat_q_few<type, 2, 1, false, fp4>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
 }
 
-template <ggml_type type, bool fp4 = false>
+template <ggml_type type, bool fp4 = false, bool planar_q8 = false>
 static void launch_mul_mat_q_few_switch_ncg(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const int4 * src1_q, const float * y_scale, const float * x_scale, const int * pairs, const int npairs_max, const int ncg, cudaStream_t stream) {
     if (pairs) {
-        if constexpr (mmq_few_id_supported(type)) {
+        if constexpr (!planar_q8 && mmq_few_id_supported(type)) {
             launch_mul_mat_q_few<type, 1, 1, true>(src0, src1, dst, src1_q, y_scale, x_scale, stream, pairs, npairs_max);
         } else {
             GGML_ABORT("fatal error"); // see ggml_cuda_mmq_few_min_ncols
@@ -1352,13 +1399,17 @@ static void launch_mul_mat_q_few_switch_ncg(const ggml_tensor * src0, const ggml
     }
     switch (ncg) {
         case 1:
-            launch_mul_mat_q_few<type, 1, 1, false, fp4>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
+            launch_mul_mat_q_few<type, 1, 1, false, fp4, planar_q8>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
             break;
         case 2:
-            launch_mul_mat_q_few_tall<type, fp4>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
+            if constexpr (planar_q8) {
+                launch_mul_mat_q_few<type, 2, 1, false, false, true>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
+            } else {
+                launch_mul_mat_q_few_tall<type, fp4>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
+            }
             break;
         case 3:
-            launch_mul_mat_q_few<type, 3, 1, false, fp4>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
+            launch_mul_mat_q_few<type, 3, 1, false, fp4, planar_q8>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
             break;
         default:
             GGML_ABORT("fatal error");
@@ -1580,7 +1631,11 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
 
     switch (src0->type) {
         case GGML_TYPE_Q8_0:
-            launch_mul_mat_q_few_switch_ncg<GGML_TYPE_Q8_0>(src0, src1, dst, src1_q_ptr, nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
+            if (!ids && (ggml_cuda_planar_q8_0_lookup(src0->data) || ggml_cuda_planar_q8_0_maybe_repack(src0, ctx.device, stream))) {
+                launch_mul_mat_q_few_switch_ncg<GGML_TYPE_Q8_0, false, true>(src0, src1, dst, src1_q_ptr, nullptr, x_scale_d, nullptr, 0, ncg, stream);
+            } else {
+                launch_mul_mat_q_few_switch_ncg<GGML_TYPE_Q8_0>(src0, src1, dst, src1_q_ptr, nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
+            }
             break;
         case GGML_TYPE_Q3_K:
             launch_mul_mat_q_few_switch_ncg<GGML_TYPE_Q3_K>(src0, src1, dst, src1_q_ptr, nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
@@ -1667,7 +1722,7 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
     if (has_ids) { // after MMVQ, which is faster up to its max. batch size
         return get_mmvq_mmid_max_batch(type, cc) + 1;
     }
-    switch (type) { // all GPUs except DGX Spark, tuned on RTX 5090
+    switch (type) { // all GPUs except DGX Spark, tuned on RTX 5090 (also verified optimal on GA102 RTX 3090 for Q8_0=5, Q6_K=4)
         case GGML_TYPE_Q3_K:   return 3;
         case GGML_TYPE_Q5_K:   return 3;
         case GGML_TYPE_Q4_K:   return 4;

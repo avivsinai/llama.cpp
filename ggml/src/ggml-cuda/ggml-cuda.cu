@@ -1375,6 +1375,18 @@ bool ggml_cuda_planar_q8_0_enabled() {
     return enabled;
 }
 
+bool ggml_cuda_sm86_planar_q8_0_enabled() {
+    static const bool enabled = []() {
+        const char * v = std::getenv("GGML_CUDA_SM86_PLANAR_Q8_0");
+        if (v && v[0] != '\0') {
+            return std::atoi(v) != 0;
+        }
+        const char * nv = std::getenv("GGML_CUDA_SM86_NATIVE_MMVQ");
+        return (nv && nv[0] != '\0') ? (std::atoi(nv) != 0) : false;
+    }();
+    return enabled;
+}
+
 bool ggml_cuda_planar_lookup(const void * ptr, ggml_type * out_type, int * out_nb) {
     if (g_planar_count.load(std::memory_order_relaxed) == 0 || ptr == nullptr) {
         return false;
@@ -1435,11 +1447,22 @@ bool ggml_cuda_planar_q8_0_lookup(const void * ptr, int * out_nb) {
 }
 
 bool ggml_cuda_planar_q8_0_eligible(const ggml_tensor * src0, int device) {
-    if (!ggml_cuda_planar_q8_0_enabled() || src0 == nullptr || src0->type != GGML_TYPE_Q8_0) {
+    if (src0 == nullptr || src0->type != GGML_TYPE_Q8_0) {
         return false;
     }
     const int cc = ggml_cuda_info().devices[device].cc;
-    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc >= GGML_CUDA_CC_VOLTA) {
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc)) {
+        return false;
+    }
+    if (cc < GGML_CUDA_CC_VOLTA) {
+        if (!ggml_cuda_planar_q8_0_enabled()) {
+            return false;
+        }
+    } else if (cc >= GGML_CUDA_CC_TURING) {
+        if (!ggml_cuda_sm86_planar_q8_0_enabled()) {
+            return false;
+        }
+    } else {
         return false;
     }
     const ggml_tensor * root = src0->view_src ? src0->view_src : src0;
@@ -1635,6 +1658,13 @@ bool ggml_cuda_planar_q8_0_maybe_repack(const ggml_tensor * src0, int device, cu
     }
     if (const ggml_cuda_planar_entry * existing = sm52_planar_find_locked(src0_addr)) {
         return existing->type == GGML_TYPE_Q8_0 && existing->nb == nb;
+    }
+
+    // Never launch an in-place repack kernel during CUDA graph capture: replaying
+    // the captured graph would repack already-planar weights on every replay.
+    cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &capture_status) == cudaSuccess && capture_status != cudaStreamCaptureStatusNone) {
+        return false;
     }
 
     sm52_planar_register_stats_once();
@@ -3128,9 +3158,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVF (F8_E4M3), MMVQ and MMQ
+    // mmq-few natively supports planar Q8_0 (aligned 16B cp.async + LDS.32); only planar Q6_K bypasses mmq-few.
     const bool is_planar_q6k = src0->type == GGML_TYPE_Q6_K && ggml_cuda_planar_q6k_lookup(src0->data);
-    const bool is_planar_q8  = src0->type == GGML_TYPE_Q8_0 && ggml_cuda_planar_q8_0_lookup(src0->data);
-    const bool use_mmq_few = !(is_planar_q6k || is_planar_q8) && ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
+    const bool use_mmq_few = !is_planar_q6k && ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
 
     if (!use_mmq_few && ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11, /*mul_mat_id =*/ false)) {
         // The custom vector kernel can be used over batched cuBLAS GEMM.

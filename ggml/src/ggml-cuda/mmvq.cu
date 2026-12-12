@@ -1346,6 +1346,7 @@ static __device__ __forceinline__ int sm52_dp4a_unpacked(const sm52_u4_unpacked 
 #include "sm52-moe.cuh"
 #include "sm52-moe-grouped.cuh"
 #include "sm52-q8-0.cuh"
+#include "sm86-q8-0.cuh"
 
 // Zero-divergence __ldg block_q8_0 loader: uses Maxwell unified Texture/RO L1 coalescer
 // for arbitrary 2-byte aligned block_q8_0 rows without warp divergence or shuffle barriers.
@@ -4298,6 +4299,8 @@ void ggml_cuda_mul_mat_vec_q(
     if (!ids && src0->type == GGML_TYPE_Q8_0 &&
         ne02 == 1 && ne03 == 1 &&
         ncols_dst >= 1 && ncols_dst <= 8 && get_sm52_wpr_mode() >= 1 &&
+        GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[ctx.device].cc) &&
+        ggml_cuda_info().devices[ctx.device].cc < GGML_CUDA_CC_VOLTA &&
         (!fusion || (!fusion->shared_up && !fusion->x_scale && !fusion->gate_scale &&
                      (ncols_dst == 1 || (fusion->gate != nullptr && !fusion->x_bias && !fusion->gate_bias)))) &&
         ggml_cuda_planar_q8_0_eligible(src0, ctx.device) &&
@@ -4443,6 +4446,78 @@ void ggml_cuda_mul_mat_vec_q(
                 case 8: dispatch_q8_batch(std::integral_constant<int, 8>{}); return;
                 default: break;
             }
+        }
+    }
+
+    // Native Turing/Ampere+ (sm_86) 128-bit (int4) Planar Q8_0 __dp4a MMVQ (unfused n=1..8 & fused n=1..4).
+    if (!ids && src0->type == GGML_TYPE_Q8_0 &&
+        ne02 == 1 && ne03 == 1 &&
+        ncols_dst >= 1 && ncols_dst <= 8 &&
+        GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[ctx.device].cc) &&
+        ggml_cuda_info().devices[ctx.device].cc >= GGML_CUDA_CC_TURING &&
+        (!fusion || (!fusion->shared_up && !fusion->x_scale && !fusion->gate_scale &&
+                     (ncols_dst == 1 || (ncols_dst <= 4 && fusion->gate != nullptr && !fusion->x_bias && !fusion->gate_bias)))) &&
+        ggml_cuda_planar_q8_0_eligible(src0, ctx.device) &&
+        (!fusion || !fusion->gate || ggml_cuda_planar_q8_0_eligible(fusion->gate, ctx.device)) &&
+        ggml_cuda_planar_q8_0_maybe_repack(src0, ctx.device, stream) &&
+        (!fusion || !fusion->gate || ggml_cuda_planar_q8_0_maybe_repack(fusion->gate, ctx.device, stream))) {
+        auto launch_sm86_unfused = [&](auto n_tag, auto nw_tag, auto rpw_tag) {
+            constexpr int n   = decltype(n_tag)::value;
+            constexpr int nw  = decltype(nw_tag)::value;
+            constexpr int rpw = decltype(rpw_tag)::value;
+            const int nblocks = (ne01 + nw * rpw - 1) / (nw * rpw);
+            const dim3 grid(nblocks, (unsigned) nchannels_dst, (unsigned) ne3);
+            const dim3 block(32, nw, 1);
+            const ggml_cuda_kernel_launch_params lp(grid, block, 0, stream);
+            ggml_cuda_kernel_launch(mul_mat_vec_q8_0_sm86_planar_i4<n, nw, rpw>, lp,
+                src0->data, src1_q8_1_ptr, dst_d, (uint32_t) ne00, (uint32_t) ne01,
+                (uint32_t) stride_col_y, (uint32_t) stride_col_dst,
+                (uint32_t) stride_channel_y, (uint32_t) stride_channel_dst,
+                (uint32_t) s13, (uint32_t) s3);
+        };
+        auto launch_sm86_fused = [&](auto n_tag, auto nw_tag) {
+            constexpr int n  = decltype(n_tag)::value;
+            constexpr int nw = decltype(nw_tag)::value;
+            const int nblocks = (ne01 + nw - 1) / nw;
+            const dim3 grid(nblocks, (unsigned) nchannels_dst, (unsigned) ne3);
+            const dim3 block(32, nw, 1);
+            const ggml_cuda_kernel_launch_params lp(grid, block, 0, stream);
+            ggml_cuda_kernel_launch(mul_mat_vec_q8_0_sm86_planar_i4_fused<n, nw>, lp,
+                src0->data, src1_q8_1_ptr, fusion_local, dst_d, (uint32_t) ne00, (uint32_t) ne01,
+                (uint32_t) stride_col_y, (uint32_t) stride_col_dst,
+                (uint32_t) stride_channel_y, (uint32_t) stride_channel_dst,
+                (uint32_t) s13, (uint32_t) s3);
+        };
+        auto dispatch_sm86 = [&](auto n_tag) {
+            constexpr int n = decltype(n_tag)::value;
+            if (fusion != nullptr) {
+                if constexpr (n <= 4) {
+                    if (ne01 >= 2048) {
+                        launch_sm86_fused(n_tag, std::integral_constant<int, 4>{});
+                    } else {
+                        launch_sm86_fused(n_tag, std::integral_constant<int, 2>{});
+                    }
+                }
+                return;
+            }
+            if (ne01 < 1024) {
+                launch_sm86_unfused(n_tag, std::integral_constant<int, 2>{}, std::integral_constant<int, 1>{});
+            } else if constexpr (n == 1) {
+                launch_sm86_unfused(n_tag, std::integral_constant<int, 4>{}, std::integral_constant<int, 1>{});
+            } else {
+                launch_sm86_unfused(n_tag, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
+            }
+        };
+        switch (ncols_dst) {
+            case 1: dispatch_sm86(std::integral_constant<int, 1>{}); return;
+            case 2: dispatch_sm86(std::integral_constant<int, 2>{}); return;
+            case 3: dispatch_sm86(std::integral_constant<int, 3>{}); return;
+            case 4: dispatch_sm86(std::integral_constant<int, 4>{}); return;
+            case 5: dispatch_sm86(std::integral_constant<int, 5>{}); return;
+            case 6: dispatch_sm86(std::integral_constant<int, 6>{}); return;
+            case 7: dispatch_sm86(std::integral_constant<int, 7>{}); return;
+            case 8: dispatch_sm86(std::integral_constant<int, 8>{}); return;
+            default: break;
         }
     }
 
