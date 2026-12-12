@@ -4960,6 +4960,47 @@ void ggml_cuda_mul_mat_vec_q(
         }
     }
 
+    // Native Turing/Ampere+ (sm_86) 128-bit (int4) Planar Q8_0 MoE (MUL_MAT_ID) for ncols_dst == 1.
+    if (ids && src0->type == GGML_TYPE_Q8_0 &&
+        ne03 == 1 && ne3 == 1 && ncols_dst == 1 &&
+        GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[ctx.device].cc) &&
+        ggml_cuda_info().devices[ctx.device].cc >= GGML_CUDA_CC_TURING &&
+        (!fusion || (!fusion->shared_up && !fusion->x_scale && !fusion->gate_scale)) &&
+        ggml_cuda_planar_q8_0_eligible(src0, ctx.device) &&
+        (!fusion || !fusion->gate || ggml_cuda_planar_q8_0_eligible(fusion->gate, ctx.device)) &&
+        ggml_cuda_planar_q8_0_maybe_repack(src0, ctx.device, stream) &&
+        (!fusion || !fusion->gate || ggml_cuda_planar_q8_0_maybe_repack(fusion->gate, ctx.device, stream))) {
+        const uint3 nchannels_y_fd = init_fastdiv_values((uint32_t) nchannels_y);
+        const bool has_f = fusion != nullptr;
+        constexpr int nw = 4;
+        if (has_f) {
+            constexpr int rpw = 2;
+            const int nblocks = (ne01 + nw * rpw - 1) / (nw * rpw);
+            const dim3 grid(nblocks, (unsigned) nchannels_dst);
+            const dim3 block(32, nw, 1);
+            const ggml_cuda_kernel_launch_params lp(grid, block, 0, stream);
+            ggml_cuda_kernel_launch(mul_mat_vec_q8_0_sm86_planar_moe<rpw, true, true>, lp,
+                src0->data, src1_q8_1_ptr, ids_d, fusion_local, dst_d,
+                (uint32_t) ne00, nchannels_y_fd, (uint32_t) ne01,
+                (uint32_t) stride_col_y, (uint32_t) stride_col_dst,
+                (uint32_t) s02, (uint32_t) stride_channel_y, (uint32_t) stride_channel_dst,
+                (uint32_t) ncols_dst, (uint32_t) ids_stride, (const uint32_t *) nullptr);
+        } else {
+            constexpr int rpw = 4;
+            const int nblocks = (ne01 + nw * rpw - 1) / (nw * rpw);
+            const dim3 grid(nblocks, (unsigned) nchannels_dst);
+            const dim3 block(32, nw, 1);
+            const ggml_cuda_kernel_launch_params lp(grid, block, 0, stream);
+            ggml_cuda_kernel_launch(mul_mat_vec_q8_0_sm86_planar_moe<rpw, false, true>, lp,
+                src0->data, src1_q8_1_ptr, ids_d, fusion_local, dst_d,
+                (uint32_t) ne00, nchannels_y_fd, (uint32_t) ne01,
+                (uint32_t) stride_col_y, (uint32_t) stride_col_dst,
+                (uint32_t) s02, (uint32_t) stride_channel_y, (uint32_t) stride_channel_dst,
+                (uint32_t) ncols_dst, (uint32_t) ids_stride, (const uint32_t *) nullptr);
+        }
+        return;
+    }
+
     // Native dp4a (Volta+ / sm_86) bitonic-sorted L1/L2 co-scheduled MoE (MUL_MAT_ID) for n=2..8.
     // Reuses the exact context-owned moe_sort cache and dispatches stock mul_mat_vec_q_moe (0-bit-diff).
     if (ids && ne03 == 1 && ne3 == 1 && ncols_dst >= 2 && ncols_dst <= MMVQ_MAX_BATCH_SIZE &&
@@ -5041,6 +5082,45 @@ void ggml_cuda_mul_mat_vec_q(
                         (uint32_t) ncols_dst, (uint32_t) ids_stride, warp_size, (int) nchannels_dst, stream, sorted_slots_d);
                     return;
                 case GGML_TYPE_Q8_0:
+                    if (cc >= GGML_CUDA_CC_TURING &&
+                        (!fusion || (!fusion->shared_up && !fusion->x_scale && !fusion->gate_scale)) &&
+                        ggml_cuda_planar_q8_0_eligible(src0, ctx.device) &&
+                        (!fusion || !fusion->gate || ggml_cuda_planar_q8_0_eligible(fusion->gate, ctx.device)) &&
+                        ggml_cuda_planar_q8_0_maybe_repack(src0, ctx.device, stream) &&
+                        (!fusion || !fusion->gate || ggml_cuda_planar_q8_0_maybe_repack(fusion->gate, ctx.device, stream))) {
+                        if (has_f) {
+                            constexpr int rpw = 2;
+                            const int nblocks = (ne01 + rpw - 1) / rpw;
+                            const dim3 grid(nblocks, (unsigned) nchannels_dst);
+                            const dim3 block(32, (unsigned) ncols_dst, 1);
+                            const ggml_cuda_kernel_launch_params lp(grid, block, 0, stream);
+                            ggml_cuda_kernel_launch(mul_mat_vec_q8_0_sm86_planar_moe<rpw, true, false>, lp,
+                                src0->data, src1_q8_1_ptr, ids_d, fusion_local, dst_d,
+                                (uint32_t) ne00, nchannels_y_fd, (uint32_t) ne01,
+                                (uint32_t) stride_col_y, (uint32_t) stride_col_dst,
+                                (uint32_t) s02, (uint32_t) stride_channel_y, (uint32_t) stride_channel_dst,
+                                (uint32_t) ncols_dst, (uint32_t) ids_stride, (const uint32_t *) sorted_slots_d);
+                        } else {
+                            constexpr int rpw = 4;
+                            const int nblocks = (ne01 + rpw - 1) / rpw;
+                            const dim3 grid(nblocks, (unsigned) nchannels_dst);
+                            const dim3 block(32, (unsigned) ncols_dst, 1);
+                            const ggml_cuda_kernel_launch_params lp(grid, block, 0, stream);
+                            ggml_cuda_kernel_launch(mul_mat_vec_q8_0_sm86_planar_moe<rpw, false, false>, lp,
+                                src0->data, src1_q8_1_ptr, ids_d, fusion_local, dst_d,
+                                (uint32_t) ne00, nchannels_y_fd, (uint32_t) ne01,
+                                (uint32_t) stride_col_y, (uint32_t) stride_col_dst,
+                                (uint32_t) s02, (uint32_t) stride_channel_y, (uint32_t) stride_channel_dst,
+                                (uint32_t) ncols_dst, (uint32_t) ids_stride, (const uint32_t *) sorted_slots_d);
+                        }
+                        return;
+                    }
+                    ggml_cuda_planar_unrepack_and_exclude(src0, ctx.device, stream);
+                    if (fusion) {
+                        if (fusion->gate)        ggml_cuda_planar_unrepack_and_exclude(fusion->gate, ctx.device, stream);
+                        if (fusion->shared_up)   ggml_cuda_planar_unrepack_and_exclude(fusion->shared_up, ctx.device, stream);
+                        if (fusion->shared_gate) ggml_cuda_planar_unrepack_and_exclude(fusion->shared_gate, ctx.device, stream);
+                    }
                     mul_mat_vec_q_moe_launch<GGML_TYPE_Q8_0>(
                         src0->data, src1_q8_1_ptr, ids_d, fusion_local, dst_d,
                         (uint32_t) ne00, nchannels_y_fd, (uint32_t) ne01,

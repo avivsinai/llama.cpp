@@ -721,7 +721,7 @@ static __global__ void mul_mat_q_few(
     static_assert(warp_size == WARP_SIZE, "unsupported warp size");
     static_assert(!has_ids || (ncg == 1 && nmt == 1), "unsupported MUL_MAT_ID config");
     static_assert(!fp4 || (type == GGML_TYPE_NVFP4 && !has_ids), "4-bit src1 is only supported for NVFP4 MUL_MAT");
-    static_assert(!planar_q8 || (type == GGML_TYPE_Q8_0 && !has_ids && !fp4), "planar_q8 is only supported for Q8_0 MUL_MAT");
+    static_assert(!planar_q8 || (type == GGML_TYPE_Q8_0 && !fp4), "planar_q8 is only supported for Q8_0");
     static_assert(type != GGML_TYPE_F8_E4M3 || !has_ids, "F8_E4M3 is only supported for MUL_MAT");
 
     constexpr bool f16_y = type == GGML_TYPE_F8_E4M3; // FP16 src1
@@ -1390,8 +1390,8 @@ template <ggml_type type, bool fp4 = false, bool planar_q8 = false>
 static void launch_mul_mat_q_few_switch_ncg(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const int4 * src1_q, const float * y_scale, const float * x_scale, const int * pairs, const int npairs_max, const int ncg, cudaStream_t stream) {
     if (pairs) {
-        if constexpr (!planar_q8 && mmq_few_id_supported(type)) {
-            launch_mul_mat_q_few<type, 1, 1, true>(src0, src1, dst, src1_q, y_scale, x_scale, stream, pairs, npairs_max);
+        if constexpr (mmq_few_id_supported(type)) {
+            launch_mul_mat_q_few<type, 1, 1, true, false, planar_q8>(src0, src1, dst, src1_q, y_scale, x_scale, stream, pairs, npairs_max);
         } else {
             GGML_ABORT("fatal error"); // see ggml_cuda_mmq_few_min_ncols
         }
@@ -1631,8 +1631,8 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
 
     switch (src0->type) {
         case GGML_TYPE_Q8_0:
-            if (!ids && (ggml_cuda_planar_q8_0_lookup(src0->data) || ggml_cuda_planar_q8_0_maybe_repack(src0, ctx.device, stream))) {
-                launch_mul_mat_q_few_switch_ncg<GGML_TYPE_Q8_0, false, true>(src0, src1, dst, src1_q_ptr, nullptr, x_scale_d, nullptr, 0, ncg, stream);
+            if (ggml_cuda_planar_q8_0_lookup(src0->data) || ggml_cuda_planar_q8_0_maybe_repack(src0, ctx.device, stream)) {
+                launch_mul_mat_q_few_switch_ncg<GGML_TYPE_Q8_0, false, true>(src0, src1, dst, src1_q_ptr, nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
             } else {
                 launch_mul_mat_q_few_switch_ncg<GGML_TYPE_Q8_0>(src0, src1, dst, src1_q_ptr, nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
             }

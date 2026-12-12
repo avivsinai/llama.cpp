@@ -20,6 +20,7 @@ bool ggml_cuda_planar_q6k_enabled();
 bool ggml_cuda_planar_q6k4_enabled();
 bool ggml_cuda_planar_q8_0_enabled();
 bool ggml_cuda_sm86_planar_q8_0_enabled();
+bool ggml_cuda_sm86_planar_q8_0_moe_enabled();
 
 bool ggml_cuda_planar_lookup(const void * ptr, ggml_type * out_type = nullptr, int * out_nb = nullptr);
 bool ggml_cuda_planar_q6k_lookup(const void * ptr, int * out_nb = nullptr);
