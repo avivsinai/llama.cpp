@@ -1731,10 +1731,11 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
         case GGML_TYPE_Q8_0: {
             static const int q8_min = []() {
                 const char * v = std::getenv("GGML_CUDA_SM86_Q8_MMQ_FEW_MIN_NCOLS");
-                if (!v || v[0] == '\0') {
-                    return 5;
+                if (v && v[0] != '\0') {
+                    return std::atoi(v);
                 }
-                return std::atoi(v);
+                const char * p = std::getenv("GGML_CUDA_SM86_PLANAR_Q8_0");
+                return (p && std::atoi(p) != 0) ? 9 : 5;
             }();
             return q8_min;
         }

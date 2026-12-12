@@ -4464,7 +4464,7 @@ void ggml_cuda_mul_mat_vec_q(
         static const int sm86_planar_v2 = []() {
             const char * v = std::getenv("GGML_CUDA_SM86_PLANAR_V2");
             if (!v || v[0] == '\0') {
-                return 15; // bit1: k256 half-warp, bit2: small-N ksplit, bit4: med-N ksplit, bit8: unroll2 + k512 rpw2
+                return 5; // bit1: k256 half-warp + bit4: med-N (4096,2048) ksplit (verified best in r25 ABBA)
             }
             return std::atoi(v);
         }();
