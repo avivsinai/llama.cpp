@@ -414,8 +414,10 @@ void ggml_cuda_mul_mat_q(
                                          ne11 * ne10_padded * sizeof(block_q8_1) / (QK8_1 * sizeof(int));
     const int64_t s13 = ne12*s12;
 
-    const bool is_planar_q6k4 = (src0->type == GGML_TYPE_Q6_K) &&
-        (ggml_cuda_planar_q6k4_lookup(src0->data) || ggml_cuda_planar_q6k4_maybe_repack(src0, ctx.device, stream));
+    const bool is_planar_x =
+        ((src0->type == GGML_TYPE_Q6_K) &&
+         (ggml_cuda_planar_q6k4_lookup(src0->data) || ggml_cuda_planar_q6k4_maybe_repack(src0, ctx.device, stream))) ||
+        ((src0->type == GGML_TYPE_Q8_0) && ggml_cuda_planar_q8_0_lookup(src0->data));
 
     // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
     const mmq_args args = {
@@ -424,7 +426,7 @@ void ggml_cuda_mul_mat_q(
         ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
         ne02,    1, s02, s12, s2,
         ne03, ne13, s03, s13, s3,
-        ntj, J_best, fusion_device, is_planar_q6k4};
+        ntj, J_best, fusion_device, is_planar_x};
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }

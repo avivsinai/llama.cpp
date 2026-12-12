@@ -262,3 +262,199 @@ static __global__ void mul_mat_vec_q8_0_sm86_planar_i4_fused(
         }
     }
 }
+
+// Native sm_86+ 128-bit (int4) Planar Q8_0 MoE (MUL_MAT_ID) kernel for n=1..8 (unfused & fused gate+up+GLU).
+// Works with per-row 3D in-place planar Q8_0 (zero extra VRAM) and optional bitonic-sorted sorted_slots for L1/L2 reuse.
+template <int c_rpw, bool has_fusion, bool c_n1_mode>
+static __global__ void mul_mat_vec_q8_0_sm86_planar_moe(
+        const void * __restrict__ vx, const void * __restrict__ vy, const int32_t * __restrict__ ids,
+        const ggml_cuda_mm_fusion_args_device fusion, float * __restrict__ dst,
+        const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
+        const uint32_t stride_col_y, const uint32_t stride_col_dst,
+        const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
+        const uint32_t ncols_dst, const uint32_t ids_stride,
+        const uint32_t * __restrict__ sorted_slots) {
+    uint32_t row0;
+    uint32_t token_idx;
+    uint32_t channel_dst;
+    if constexpr (c_n1_mode) {
+        row0        = (blockIdx.x * blockDim.y + threadIdx.y) * c_rpw;
+        token_idx   = 0;
+        channel_dst = blockIdx.y;
+    } else {
+        row0        = blockIdx.x * c_rpw;
+        token_idx   = threadIdx.y;
+        channel_dst = blockIdx.y;
+        if (token_idx >= ncols_dst) {
+            return;
+        }
+    }
+    if (row0 >= nrows_x) {
+        return;
+    }
+
+    ggml_cuda_pdl_sync();
+    int32_t id;
+    if constexpr (!c_n1_mode) {
+        if (sorted_slots != nullptr) {
+            const uint32_t slot  = sorted_slots[blockIdx.y * ncols_dst + threadIdx.y];
+            const uint32_t exp_u = slot >> 16;
+            token_idx   = (slot >> 8) & 0xFFu;
+            channel_dst = slot & 0xFFu;
+            id          = (exp_u == 0xFFFFu) ? -1 : (int32_t) exp_u;
+        } else {
+            id = ids[channel_dst + token_idx * ids_stride];
+        }
+    } else {
+        id = ids[channel_dst + token_idx * ids_stride];
+    }
+
+    float * dst_row = dst + (size_t) channel_dst * stride_channel_dst + (size_t) token_idx * stride_col_dst + row0;
+    if (id < 0) {
+        if (threadIdx.x == 0) {
+#pragma unroll
+            for (int i = 0; i < c_rpw; ++i) {
+                if (row0 + i < nrows_x) {
+                    dst_row[i] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
+
+    const int nb = (int) (ncols_x / QK8_0);
+    const size_t row_bytes = (size_t) nb * sizeof(block_q8_0);
+    const size_t d_off     = (size_t) nb * QK8_0;
+    const size_t exp_bytes = (size_t) stride_channel_x * sizeof(block_q8_0);
+    const int blk0 = (int) (threadIdx.x >> 1);
+    const int qoff = (int) ((threadIdx.x & 1) << 2);
+
+    const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
+    const block_q8_1 * y_base = ((const block_q8_1 *) vy)
+        + (size_t) channel_y * stride_channel_y + (size_t) token_idx * stride_col_y;
+
+    const uint8_t * x_base = ((const uint8_t *) vx) + (size_t) id * exp_bytes + (size_t) row0 * row_bytes;
+    const bool use_gate = has_fusion && fusion.gate != nullptr;
+    const uint8_t * g_base = use_gate
+        ? (((const uint8_t *) fusion.gate) + (size_t) id * exp_bytes + (size_t) row0 * row_bytes)
+        : nullptr;
+
+    float tmp[c_rpw]      = {0.0f};
+    float tmp_gate[c_rpw] = {0.0f};
+
+    if (row0 + c_rpw <= nrows_x) {
+        const int4 * px[c_rpw];
+        const half * pd[c_rpw];
+        const int4 * pgx[c_rpw];
+        const half * pgd[c_rpw];
+#pragma unroll
+        for (int i = 0; i < c_rpw; ++i) {
+            const uint8_t * r = x_base + (size_t) i * row_bytes;
+            px[i] = ((const int4 *) r) + threadIdx.x;
+            pd[i] = ((const half *) (r + d_off)) + blk0;
+            if constexpr (has_fusion) {
+                if (use_gate) {
+                    const uint8_t * rg = g_base + (size_t) i * row_bytes;
+                    pgx[i] = ((const int4 *) rg) + threadIdx.x;
+                    pgd[i] = ((const half *) (rg + d_off)) + blk0;
+                }
+            }
+        }
+        for (int blk = blk0; blk < nb; blk += 16) {
+            const block_q8_1 * by = y_base + blk;
+            const int * py = ((const int *) by->qs) + qoff;
+            const int uy0 = sm86_q8_ldg_i32(py + 0);
+            const int uy1 = sm86_q8_ldg_i32(py + 1);
+            const int uy2 = sm86_q8_ldg_i32(py + 2);
+            const int uy3 = sm86_q8_ldg_i32(py + 3);
+            const float d8 = sm86_q8_ldg_d8(by);
+
+#pragma unroll
+            for (int i = 0; i < c_rpw; ++i) {
+                const int4  qx = sm86_q8_ldg_i4(px[i]);
+                const float dx = sm86_q8_ldg_f16(pd[i]);
+                px[i] += 32;
+                pd[i] += 16;
+                int s = ggml_cuda_dp4a(qx.x, uy0, 0);
+                s     = ggml_cuda_dp4a(qx.y, uy1, s);
+                s     = ggml_cuda_dp4a(qx.z, uy2, s);
+                s     = ggml_cuda_dp4a(qx.w, uy3, s);
+                tmp[i] += (dx * d8) * float(s);
+
+                if constexpr (has_fusion) {
+                    if (use_gate) {
+                        const int4  qg = sm86_q8_ldg_i4(pgx[i]);
+                        const float dg = sm86_q8_ldg_f16(pgd[i]);
+                        pgx[i] += 32;
+                        pgd[i] += 16;
+                        int sg = ggml_cuda_dp4a(qg.x, uy0, 0);
+                        sg     = ggml_cuda_dp4a(qg.y, uy1, sg);
+                        sg     = ggml_cuda_dp4a(qg.z, uy2, sg);
+                        sg     = ggml_cuda_dp4a(qg.w, uy3, sg);
+                        tmp_gate[i] += (dg * d8) * float(sg);
+                    }
+                }
+            }
+        }
+    } else {
+        for (int blk = blk0; blk < nb; blk += 16) {
+            const block_q8_1 * by = y_base + blk;
+            const int * py = ((const int *) by->qs) + qoff;
+            const int uy0 = sm86_q8_ldg_i32(py + 0);
+            const int uy1 = sm86_q8_ldg_i32(py + 1);
+            const int uy2 = sm86_q8_ldg_i32(py + 2);
+            const int uy3 = sm86_q8_ldg_i32(py + 3);
+            const float d8 = sm86_q8_ldg_d8(by);
+
+#pragma unroll
+            for (int i = 0; i < c_rpw; ++i) {
+                if (row0 + i < nrows_x) {
+                    const uint8_t * r = x_base + (size_t) i * row_bytes;
+                    const int4  qx = sm86_q8_ldg_i4(((const int4 *) r) + blk * 2 + (threadIdx.x & 1));
+                    const float dx = sm86_q8_ldg_f16(((const half *) (r + d_off)) + blk);
+                    int s = ggml_cuda_dp4a(qx.x, uy0, 0);
+                    s     = ggml_cuda_dp4a(qx.y, uy1, s);
+                    s     = ggml_cuda_dp4a(qx.z, uy2, s);
+                    s     = ggml_cuda_dp4a(qx.w, uy3, s);
+                    tmp[i] += (dx * d8) * float(s);
+
+                    if constexpr (has_fusion) {
+                        if (use_gate) {
+                            const uint8_t * rg = g_base + (size_t) i * row_bytes;
+                            const int4  qg = sm86_q8_ldg_i4(((const int4 *) rg) + blk * 2 + (threadIdx.x & 1));
+                            const float dg = sm86_q8_ldg_f16(((const half *) (rg + d_off)) + blk);
+                            int sg = ggml_cuda_dp4a(qg.x, uy0, 0);
+                            sg     = ggml_cuda_dp4a(qg.y, uy1, sg);
+                            sg     = ggml_cuda_dp4a(qg.z, uy2, sg);
+                            sg     = ggml_cuda_dp4a(qg.w, uy3, sg);
+                            tmp_gate[i] += (dg * d8) * float(sg);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ggml_cuda_pdl_lc();
+
+#pragma unroll
+    for (int i = 0; i < c_rpw; ++i) {
+        float u = warp_reduce_sum<32>(tmp[i]);
+        float g = (has_fusion && use_gate) ? warp_reduce_sum<32>(tmp_gate[i]) : 0.0f;
+        if (threadIdx.x == 0 && row0 + i < nrows_x) {
+            if constexpr (has_fusion) {
+                const size_t bias_idx = (size_t) id * stride_channel_dst + row0 + i;
+                if (fusion.x_bias != nullptr) {
+                    u += ((const float *) fusion.x_bias)[bias_idx];
+                }
+                if (use_gate) {
+                    if (fusion.gate_bias != nullptr) {
+                        g += ((const float *) fusion.gate_bias)[bias_idx];
+                    }
+                    u = ggml_cuda_op_glu_single(fusion.glu_op, g, u, fusion.glu_limit);
+                }
+            }
+            dst_row[i] = u;
+        }
+    }
+}

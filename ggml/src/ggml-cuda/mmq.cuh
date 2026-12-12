@@ -977,8 +977,11 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
         if constexpr (type == GGML_TYPE_Q8_0) {
             if (planar_x) {
+                const size_t exp_byte_off = (size_t) (offset_x - row_base * stride_row_x) * sizeof(block_q8_0);
+                const char * x_exp        = x + exp_byte_off;
+                const char * x_gate_exp   = has_fusion ? (x_gate + exp_byte_off) : nullptr;
                 ggml_cuda_mmq_load_tiles_q8_0_planar<type, J, fallback, has_fusion>(
-                    x, x_gate, tile_x, row_base, kb0, tile_x_i_max, stride_row_x);
+                    x_exp, x_gate_exp, tile_x, row_base, kb0, tile_x_i_max, stride_row_x);
             } else {
                 load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
             }

@@ -1397,6 +1397,17 @@ bool ggml_cuda_sm86_planar_q8_0_enabled() {
     return enabled;
 }
 
+bool ggml_cuda_sm86_planar_q8_0_moe_enabled() {
+    static const bool enabled = []() {
+        const char * v = std::getenv("GGML_CUDA_SM86_PLANAR_Q8_0_MOE");
+        if (v && v[0] != '\0') {
+            return std::atoi(v) != 0;
+        }
+        return ggml_cuda_sm86_planar_q8_0_enabled();
+    }();
+    return enabled;
+}
+
 bool ggml_cuda_planar_lookup(const void * ptr, ggml_type * out_type, int * out_nb) {
     if (g_planar_count.load(std::memory_order_relaxed) == 0 || ptr == nullptr) {
         return false;
@@ -1480,8 +1491,18 @@ bool ggml_cuda_planar_q8_0_eligible(const ggml_tensor * src0, int device) {
         ggml_backend_buffer_get_usage(root->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
         return false;
     }
-    if (root->ne[2] != 1 || root->ne[3] != 1 || src0->ne[2] != 1 || src0->ne[3] != 1) {
+    if (root->ne[3] != 1 || src0->ne[3] != 1) {
         return false;
+    }
+    const bool is_3d_moe = (root->ne[2] != 1 || src0->ne[2] != 1);
+    if (is_3d_moe) {
+        if (cc < GGML_CUDA_CC_TURING || !ggml_cuda_sm86_planar_q8_0_moe_enabled()) {
+            return false;
+        }
+        if (src0->ne[1] != root->ne[1] || src0->ne[2] != root->ne[2] ||
+            src0->nb[2] != root->nb[2] || root->ne[1] * root->ne[2] > INT32_MAX) {
+            return false;
+        }
     }
     if (root->ne[0] <= 0 || (root->ne[0] % 256) != 0 || root->ne[1] < 64) {
         return false;
@@ -1492,6 +1513,9 @@ bool ggml_cuda_planar_q8_0_eligible(const ggml_tensor * src0, int device) {
         return false;
     }
     if (src0->ne[0] != root->ne[0] || src0->nb[1] != root->nb[1] || src0->nb[1] != row_bytes) {
+        return false;
+    }
+    if (is_3d_moe && root->nb[2] != (size_t) root->ne[1] * row_bytes) {
         return false;
     }
     const uintptr_t root_addr = (uintptr_t) root->data;
@@ -1677,10 +1701,15 @@ bool ggml_cuda_planar_q8_0_maybe_repack(const ggml_tensor * src0, int device, cu
         return false;
     }
 
+    const int64_t total_rows = root->ne[1] * root->ne[2];
+    if (total_rows <= 0 || total_rows > INT32_MAX) {
+        return false;
+    }
+
     sm52_planar_register_stats_once();
     g_planar_stat_repack_q8.fetch_add(1, std::memory_order_relaxed);
-    sm52_repack_q8_0_per_row_kernel<<<(unsigned) root->ne[1], 128, row_bytes, stream>>>(
-        (uint8_t *) root->data, nb, (int) root->ne[1]);
+    sm52_repack_q8_0_per_row_kernel<<<(unsigned) total_rows, 128, row_bytes, stream>>>(
+        (uint8_t *) root->data, nb, (int) total_rows);
     CUDA_CHECK(cudaGetLastError());
 
     ggml_cuda_planar_entry e;
@@ -1689,7 +1718,7 @@ bool ggml_cuda_planar_q8_0_maybe_repack(const ggml_tensor * src0, int device, cu
     e.end    = root_addr + root_nbytes;
     e.type   = GGML_TYPE_Q8_0;
     e.nb     = nb;
-    e.nrows  = (int) root->ne[1];
+    e.nrows  = (int) total_rows;
     e.device = device;
     sm52_planar_insert_sorted_locked(e);
     return true;
