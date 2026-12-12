@@ -306,6 +306,13 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const ggml_
             }
             return std::atoi(v) >= 1;
         }();
+        static const bool sm86_native_mmvq = []() {
+            const char * v = std::getenv("GGML_CUDA_SM86_NATIVE_MMVQ");
+            if (!v || v[0] == '\0') {
+                return false;
+            }
+            return std::atoi(v) != 0;
+        }();
         static const bool sm86_fuse_mmvq = []() {
             const char * v = std::getenv("GGML_CUDA_SM86_FUSE_MMVQ");
             if (!v || v[0] == '\0') {
@@ -323,8 +330,10 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const ggml_
             src0->type == GGML_TYPE_Q8_0 &&
             ggml_cuda_planar_q8_0_eligible(src0, device) &&
             ggml_cuda_planar_q8_0_eligible(gate->src[0], device);
+        // Only engage 4-warp fused multi-token MMVQ on Turing+ when Turing+ is already using native MMVQ
+        // (either SM86_NATIVE_MMVQ=1 or SM52_WPR=0) so default r23 WPR=auto dispatch stays 0-bit-diff.
         const bool sm86_q_multi =
-            sm86_fuse_mmvq &&
+            sm86_fuse_mmvq && (sm86_native_mmvq || !sm52_wpr_enabled) &&
             GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_TURING &&
             gate != nullptr &&
             ggml_get_src_scale(tensor, 0) == nullptr &&

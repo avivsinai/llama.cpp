@@ -3534,12 +3534,20 @@ static void mul_mat_vec_q_switch_ncols_dst(
         return;
     }
 
-    // Maxwell sm_52 WPR/hoist kernels are tuned strictly for cc < Volta; newer archs (e.g. sm_86) use native dp4a MMVQ.
-    const bool is_sm52 = GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_VOLTA;
+    // Preserve r23 WPR dispatch by default for 0-bit-diff parity; opt Turing+/Ampere (sm_86)
+    // into stock native dp4a MMVQ explicitly via GGML_CUDA_SM86_NATIVE_MMVQ=1.
+    static const bool sm86_native_mmvq = []() {
+        const char * v = std::getenv("GGML_CUDA_SM86_NATIVE_MMVQ");
+        if (!v || v[0] == '\0') {
+            return false;
+        }
+        return std::atoi(v) != 0;
+    }();
+    const bool allow_sm52_wpr = !sm86_native_mmvq || (GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_VOLTA);
 
     switch (ncols_dst) {
         case 1: {
-            const int sm52_wpr = is_sm52 ? get_sm52_wpr_mode() : 0;
+            const int sm52_wpr = allow_sm52_wpr ? get_sm52_wpr_mode() : 0;
             if (sm52_wpr >= 1 && (!has_ids || get_sm52_wpr_moe())) {
                 const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
                                         fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
@@ -3689,7 +3697,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
             }
         } break;
         case 2: {
-            const int sm52_wpr_b = is_sm52 ? get_sm52_wpr_mode() : 0;
+            const int sm52_wpr_b = allow_sm52_wpr ? get_sm52_wpr_mode() : 0;
             if (!has_ids && sm52_wpr_b >= 1 && fusion.gate == nullptr && fusion.x_bias == nullptr && fusion.gate_bias == nullptr && fusion.x_scale == nullptr && fusion.gate_scale == nullptr) {
                 if constexpr (type == GGML_TYPE_Q8_0) {
                     if (get_sm52_q8_0_hoist_mode() != 0 && nrows_x <= 512) {
@@ -3727,7 +3735,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                  dims.first, dims.second, 0, ids_stride, stream);
         } break;
         case 3: {
-            const int sm52_wpr_b = is_sm52 ? get_sm52_wpr_mode() : 0;
+            const int sm52_wpr_b = allow_sm52_wpr ? get_sm52_wpr_mode() : 0;
             if (!has_ids && sm52_wpr_b >= 1 && fusion.gate == nullptr && fusion.x_bias == nullptr && fusion.gate_bias == nullptr && fusion.x_scale == nullptr && fusion.gate_scale == nullptr) {
                 if constexpr (type == GGML_TYPE_Q8_0) {
                     if (get_sm52_q8_0_hoist_mode() != 0 && nrows_x <= 512) {
@@ -3765,7 +3773,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                  dims.first, dims.second, 0, ids_stride, stream);
         } break;
         case 4: {
-            const int sm52_wpr_b = is_sm52 ? get_sm52_wpr_mode() : 0;
+            const int sm52_wpr_b = allow_sm52_wpr ? get_sm52_wpr_mode() : 0;
             if (!has_ids && sm52_wpr_b >= 1 && fusion.gate == nullptr && fusion.x_bias == nullptr && fusion.gate_bias == nullptr && fusion.x_scale == nullptr && fusion.gate_scale == nullptr) {
                 if constexpr (type == GGML_TYPE_Q8_0) {
                     if (get_sm52_q8_0_hoist_mode() != 0 && nrows_x <= 512) {
@@ -3803,7 +3811,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                  dims.first, dims.second, 0, ids_stride, stream);
         } break;
         case 5: {
-            const int sm52_wpr_b = is_sm52 ? get_sm52_wpr_mode() : 0;
+            const int sm52_wpr_b = allow_sm52_wpr ? get_sm52_wpr_mode() : 0;
             if (!has_ids && sm52_wpr_b >= 1 && fusion.gate == nullptr && fusion.x_bias == nullptr && fusion.gate_bias == nullptr && fusion.x_scale == nullptr && fusion.gate_scale == nullptr) {
                 if constexpr (type == GGML_TYPE_Q8_0) {
                     const int q8_hoist = get_sm52_q8_0_hoist_mode();
@@ -3840,7 +3848,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                  dims.first, dims.second, 0, ids_stride, stream);
         } break;
         case 6: {
-            const int sm52_wpr_b = is_sm52 ? get_sm52_wpr_mode() : 0;
+            const int sm52_wpr_b = allow_sm52_wpr ? get_sm52_wpr_mode() : 0;
             if (!has_ids && sm52_wpr_b >= 1 && fusion.gate == nullptr && fusion.x_bias == nullptr && fusion.gate_bias == nullptr && fusion.x_scale == nullptr && fusion.gate_scale == nullptr) {
                 if constexpr (type == GGML_TYPE_Q8_0) {
                     const int q8_hoist = get_sm52_q8_0_hoist_mode();
@@ -3877,7 +3885,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                  dims.first, dims.second, 0, ids_stride, stream);
         } break;
         case 7: {
-            const int sm52_wpr_b = is_sm52 ? get_sm52_wpr_mode() : 0;
+            const int sm52_wpr_b = allow_sm52_wpr ? get_sm52_wpr_mode() : 0;
             if (!has_ids && sm52_wpr_b >= 1 && fusion.gate == nullptr && fusion.x_bias == nullptr && fusion.gate_bias == nullptr && fusion.x_scale == nullptr && fusion.gate_scale == nullptr) {
                 constexpr int nw = 4;
                 constexpr int rpw = 1;
@@ -3899,7 +3907,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                  dims.first, dims.second, 0, ids_stride, stream);
         } break;
         case 8: {
-            const int sm52_wpr_b = is_sm52 ? get_sm52_wpr_mode() : 0;
+            const int sm52_wpr_b = allow_sm52_wpr ? get_sm52_wpr_mode() : 0;
             if (!has_ids && sm52_wpr_b >= 1 && fusion.gate == nullptr && fusion.x_bias == nullptr && fusion.gate_bias == nullptr && fusion.x_scale == nullptr && fusion.gate_scale == nullptr) {
                 constexpr int nw = 4;
                 constexpr int rpw = 1;
