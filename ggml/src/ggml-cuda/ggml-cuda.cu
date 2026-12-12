@@ -1389,11 +1389,10 @@ bool ggml_cuda_planar_q8_0_enabled() {
 bool ggml_cuda_sm86_planar_q8_0_enabled() {
     static const bool enabled = []() {
         const char * v = std::getenv("GGML_CUDA_SM86_PLANAR_Q8_0");
-        if (v && v[0] != '\0') {
-            return std::atoi(v) != 0;
+        if (!v || v[0] == '\0') {
+            return false;
         }
-        const char * nv = std::getenv("GGML_CUDA_SM86_NATIVE_MMVQ");
-        return (nv && nv[0] != '\0') ? (std::atoi(nv) != 0) : false;
+        return std::atoi(v) != 0;
     }();
     return enabled;
 }
