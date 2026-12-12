@@ -4080,7 +4080,7 @@ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
     static const bool use_shape_key = []() {
         const char * v = std::getenv("GGML_CUDA_GRAPH_SHAPE_KEY");
         if (!v || v[0] == '\0') {
-            return true;
+            return false;
         }
         return std::atoi(v) != 0;
     }();
