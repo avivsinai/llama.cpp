@@ -960,6 +960,30 @@ static inline bool ggml_cuda_sm86_mmvf_f_enabled() {
     return enabled;
 }
 
+static inline int ggml_cuda_sm86_mmvf_bf16_max_n() {
+    static const int max_n = []() {
+        const char * v = std::getenv("GGML_CUDA_SM86_MMVF_BF16_MAX_N");
+        if (v && v[0] != '\0') {
+            const int n = std::atoi(v);
+            return n < 1 ? 1 : (n > MMVF_MAX_BATCH_SIZE ? MMVF_MAX_BATCH_SIZE : n);
+        }
+        return 6;
+    }();
+    return max_n;
+}
+
+static inline int ggml_cuda_sm86_mmvf_f32_max_n() {
+    static const int max_n = []() {
+        const char * v = std::getenv("GGML_CUDA_SM86_MMVF_F32_MAX_N");
+        if (v && v[0] != '\0') {
+            const int n = std::atoi(v);
+            return n < 1 ? 1 : (n > MMVF_MAX_BATCH_SIZE ? MMVF_MAX_BATCH_SIZE : n);
+        }
+        return 8;
+    }();
+    return max_n;
+}
+
 template <int ncols_dst, int wpr, bool has_fusion>
 static __global__ void __launch_bounds__(128, 4)
 mul_mat_vec_bf16_sm86_i4(
@@ -1708,6 +1732,12 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
     switch (type_src0) {
         case GGML_TYPE_F32:
             if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                if (cc >= GGML_CUDA_CC_AMPERE && warp_size == 32 && ggml_cuda_sm86_mmvf_f_enabled() &&
+                    src0_ne[2]*src0_ne[3] == 1 && src0_ne[0] >= 128 && src0_ne[0] % 4 == 0) {
+                    return ne11 <= ggml_cuda_sm86_mmvf_f32_max_n();
+                }
+#endif
                 if (ampere_mma_available(cc)) {
                     return ne11 <= 3;
                 }
@@ -1780,6 +1810,13 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
                     }
                 }
                 if (ampere_mma_available(cc)) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                    if (cc >= GGML_CUDA_CC_AMPERE && warp_size == 32 && ggml_cuda_sm86_mmvf_f_enabled() &&
+                        src0_small && type_src1 == GGML_TYPE_F32 &&
+                        src0_ne[0] >= 128 && src0_ne[0] % 8 == 0 && ne11 <= ggml_cuda_sm86_mmvf_bf16_max_n()) {
+                        return true;
+                    }
+#endif
                     return src0_small && ne11 == 1;
                 }
                 if (cc >= GGML_CUDA_CC_ADA_LOVELACE) {
