@@ -1503,38 +1503,16 @@ struct ggml_backend_cuda_context {
 
     int curr_stream_no = 0;
 
-    struct cuda_graph_key {
-        const void * first_node = nullptr;
-        int          n_nodes    = 0;
-        uint64_t     shape_hash = 0;
-
-        bool operator==(const cuda_graph_key & o) const {
-            return first_node == o.first_node && n_nodes == o.n_nodes && shape_hash == o.shape_hash;
-        }
-        bool operator!=(const cuda_graph_key & o) const {
-            return !(*this == o);
-        }
-    };
-
-    struct cuda_graph_key_hash {
-        size_t operator()(const cuda_graph_key & k) const noexcept {
-            uint64_t h = (uint64_t) (uintptr_t) k.first_node;
-            h ^= (uint64_t) (uint32_t) k.n_nodes * 0x9e3779b97f4a7c15ULL;
-            h ^= k.shape_hash + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-            return (size_t) h;
-        }
-    };
-
 #ifdef USE_CUDA_GRAPH
-    // Map from (first_node_ptr, n_nodes, shape_hash) to cuda_graph - keeps multiple verify widths
-    // warm simultaneously under speculative decoding (SAM+MTP) with bounded LRU capacity.
-    std::unordered_map<cuda_graph_key, std::unique_ptr<ggml_cuda_graph>, cuda_graph_key_hash> cuda_graphs;
+    // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
+    // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)
+    std::unordered_map<const void *, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
 
     int64_t next_graph_eviction_time = 0;
     int64_t last_graph_use_time = 0;
 
     // defined in ggml-cuda.cu, which includes graph.cuh
-    ggml_cuda_graph * cuda_graph(const cuda_graph_key & key, int64_t time_now = ggml_time_us());
+    ggml_cuda_graph * cuda_graph(const void * first_node_ptr, int64_t time_now = ggml_time_us());
 
     // Check if any CUDA graph is enabled for this context (used by kernels that need to know
     // if graphs are in use without having access to the specific graph key)
