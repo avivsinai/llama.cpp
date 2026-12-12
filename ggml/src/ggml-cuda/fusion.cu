@@ -3639,6 +3639,51 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+    if (node->op == GGML_OP_SCALE && i + 5 < cgraph->n_nodes &&
+        cgraph->nodes[i + 1]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i + 1]) == GGML_UNARY_OP_SIGMOID &&
+        cgraph->nodes[i + 2]->op == GGML_OP_SCALE && cgraph->nodes[i + 3]->op == GGML_OP_DSV4_HC_POST &&
+        cgraph->nodes[i + 4]->op == GGML_OP_RMS_NORM && cgraph->nodes[i + 5]->op == GGML_OP_MUL) {
+        static constexpr ggml_op ops6[6] = {
+            GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL
+        };
+        const int outs[2] = { i + 3, i + 5 };
+        if (ggml_can_fuse_subgraph(cgraph, i, 6, ops6, outs, 2) &&
+            cgraph->nodes[i + 1]->src[0] == cgraph->nodes[i] &&
+            cgraph->nodes[i + 2]->src[0] == cgraph->nodes[i + 1] &&
+            cgraph->nodes[i + 3]->src[2] == cgraph->nodes[i + 2] &&
+            ggml_cuda_dsv4_hc_post_rms_norm_mul_eligible(cgraph->nodes[i + 3], cgraph->nodes[i + 4], cgraph->nodes[i + 5], node, cgraph->nodes[i + 2])) {
+            ggml_cuda_op_dsv4_hc_post_rms_norm_mul(*cuda_ctx, cgraph->nodes[i + 3], cgraph->nodes[i + 4], cgraph->nodes[i + 5], node, cgraph->nodes[i + 2]);
+            return 5;
+        }
+    }
+
+    if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID && i + 4 < cgraph->n_nodes &&
+        cgraph->nodes[i + 1]->op == GGML_OP_SCALE && cgraph->nodes[i + 2]->op == GGML_OP_DSV4_HC_POST &&
+        cgraph->nodes[i + 3]->op == GGML_OP_RMS_NORM && cgraph->nodes[i + 4]->op == GGML_OP_MUL) {
+        static constexpr ggml_op ops5[5] = {
+            GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL
+        };
+        const int outs[2] = { i + 2, i + 4 };
+        if (ggml_can_fuse_subgraph(cgraph, i, 5, ops5, outs, 2) &&
+            cgraph->nodes[i + 1]->src[0] == cgraph->nodes[i] &&
+            cgraph->nodes[i + 2]->src[2] == cgraph->nodes[i + 1] &&
+            ggml_cuda_dsv4_hc_post_rms_norm_mul_eligible(cgraph->nodes[i + 2], cgraph->nodes[i + 3], cgraph->nodes[i + 4], nullptr, cgraph->nodes[i + 1])) {
+            ggml_cuda_op_dsv4_hc_post_rms_norm_mul(*cuda_ctx, cgraph->nodes[i + 2], cgraph->nodes[i + 3], cgraph->nodes[i + 4], nullptr, cgraph->nodes[i + 1]);
+            return 4;
+        }
+    }
+
+    if (node->op == GGML_OP_DSV4_HC_POST && i + 2 < cgraph->n_nodes &&
+        cgraph->nodes[i + 1]->op == GGML_OP_RMS_NORM && cgraph->nodes[i + 2]->op == GGML_OP_MUL) {
+        static constexpr ggml_op ops3[3] = { GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL };
+        const int outs[2] = { i, i + 2 };
+        if (ggml_can_fuse_subgraph(cgraph, i, 3, ops3, outs, 2) &&
+            ggml_cuda_dsv4_hc_post_rms_norm_mul_eligible(node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], nullptr, nullptr)) {
+            ggml_cuda_op_dsv4_hc_post_rms_norm_mul(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], nullptr, nullptr);
+            return 2;
+        }
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 3], node, cgraph->nodes[i + 2]);
         return 3;
@@ -3697,6 +3742,51 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (cgraph->nodes[i]->op == GGML_OP_SCALE && i + 5 < cgraph->n_nodes &&
+            cgraph->nodes[i + 1]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i + 1]) == GGML_UNARY_OP_SIGMOID &&
+            cgraph->nodes[i + 2]->op == GGML_OP_SCALE && cgraph->nodes[i + 3]->op == GGML_OP_DSV4_HC_POST &&
+            cgraph->nodes[i + 4]->op == GGML_OP_RMS_NORM && cgraph->nodes[i + 5]->op == GGML_OP_MUL) {
+            static constexpr ggml_op ops6[6] = {
+                GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL
+            };
+            const int outs[2] = { i + 3, i + 5 };
+            if (ggml_can_fuse_subgraph(cgraph, i, 6, ops6, outs, 2) &&
+                cgraph->nodes[i + 1]->src[0] == cgraph->nodes[i] &&
+                cgraph->nodes[i + 2]->src[0] == cgraph->nodes[i + 1] &&
+                cgraph->nodes[i + 3]->src[2] == cgraph->nodes[i + 2] &&
+                ggml_cuda_dsv4_hc_post_rms_norm_mul_eligible(cgraph->nodes[i + 3], cgraph->nodes[i + 4], cgraph->nodes[i + 5], cgraph->nodes[i], cgraph->nodes[i + 2])) {
+                add_alloc_deps(i, i + 5);
+                i += 5;
+                continue;
+            }
+        }
+        if (cgraph->nodes[i]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i]) == GGML_UNARY_OP_SIGMOID && i + 4 < cgraph->n_nodes &&
+            cgraph->nodes[i + 1]->op == GGML_OP_SCALE && cgraph->nodes[i + 2]->op == GGML_OP_DSV4_HC_POST &&
+            cgraph->nodes[i + 3]->op == GGML_OP_RMS_NORM && cgraph->nodes[i + 4]->op == GGML_OP_MUL) {
+            static constexpr ggml_op ops5[5] = {
+                GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL
+            };
+            const int outs[2] = { i + 2, i + 4 };
+            if (ggml_can_fuse_subgraph(cgraph, i, 5, ops5, outs, 2) &&
+                cgraph->nodes[i + 1]->src[0] == cgraph->nodes[i] &&
+                cgraph->nodes[i + 2]->src[2] == cgraph->nodes[i + 1] &&
+                ggml_cuda_dsv4_hc_post_rms_norm_mul_eligible(cgraph->nodes[i + 2], cgraph->nodes[i + 3], cgraph->nodes[i + 4], nullptr, cgraph->nodes[i + 1])) {
+                add_alloc_deps(i, i + 4);
+                i += 4;
+                continue;
+            }
+        }
+        if (cgraph->nodes[i]->op == GGML_OP_DSV4_HC_POST && i + 2 < cgraph->n_nodes &&
+            cgraph->nodes[i + 1]->op == GGML_OP_RMS_NORM && cgraph->nodes[i + 2]->op == GGML_OP_MUL) {
+            static constexpr ggml_op ops3[3] = { GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL };
+            const int outs[2] = { i, i + 2 };
+            if (ggml_can_fuse_subgraph(cgraph, i, 3, ops3, outs, 2) &&
+                ggml_cuda_dsv4_hc_post_rms_norm_mul_eligible(cgraph->nodes[i], cgraph->nodes[i + 1], cgraph->nodes[i + 2], nullptr, nullptr)) {
+                add_alloc_deps(i, i + 2);
+                i += 2;
+                continue;
+            }
+        }
         if (i + 2 < cgraph->n_nodes &&
             cgraph->nodes[i]->op == GGML_OP_SCALE && cgraph->nodes[i]->type == GGML_TYPE_F32 &&
             cgraph->nodes[i]->ne[0] >= 256 && cgraph->nodes[i]->ne[2] == 1 && cgraph->nodes[i]->ne[3] == 1 &&
