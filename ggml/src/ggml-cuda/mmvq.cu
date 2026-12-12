@@ -5037,6 +5037,12 @@ void ggml_cuda_mul_mat_vec_q(
                         }
                         return;
                     }
+                    ggml_cuda_planar_unrepack_and_exclude(src0, ctx.device, stream);
+                    if (fusion) {
+                        if (fusion->gate)        ggml_cuda_planar_unrepack_and_exclude(fusion->gate, ctx.device, stream);
+                        if (fusion->shared_up)   ggml_cuda_planar_unrepack_and_exclude(fusion->shared_up, ctx.device, stream);
+                        if (fusion->shared_gate) ggml_cuda_planar_unrepack_and_exclude(fusion->shared_gate, ctx.device, stream);
+                    }
                     mul_mat_vec_q_moe_launch<GGML_TYPE_Q8_0>(
                         src0->data, src1_q8_1_ptr, ids_d, fusion_local, dst_d,
                         (uint32_t) ne00, nchannels_y_fd, (uint32_t) ne01,
