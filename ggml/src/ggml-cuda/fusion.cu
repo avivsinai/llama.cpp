@@ -385,6 +385,14 @@ static inline bool ggml_cuda_sm86_moe_sh9_enabled() {
     return enabled;
 }
 
+static inline bool ggml_cuda_sm52_moe_sh9_enabled() {
+    static const bool enabled = []() {
+        const char * v = std::getenv("GGML_CUDA_SM52_MOE_SH9");
+        return v && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return enabled;
+}
+
 static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_idx, int shared_idx) {
     if (routed_idx + 2 >= graph->n_nodes || shared_idx + 2 >= graph->n_nodes || shared_idx < routed_idx + 3) {
         return false;
@@ -423,8 +431,11 @@ static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_
     const ggml_tensor * shared_weight = shared_up->src[0];
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const bool same_type = weight->type == shared_weight->type && weight->nb[1] == shared_weight->nb[1];
-    const bool mixed_q8_0 = ggml_cuda_sm86_moe_sh9_enabled() &&
-            GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE &&
+    const bool mixed_q8_0_arch =
+            (ggml_cuda_sm86_moe_sh9_enabled() && cc >= GGML_CUDA_CC_AMPERE) ||
+            (ggml_cuda_sm52_moe_sh9_enabled() && cc < GGML_CUDA_CC_VOLTA);
+    const bool mixed_q8_0 = mixed_q8_0_arch &&
+            GGML_CUDA_CC_IS_NVIDIA(cc) &&
             shared_weight->type == GGML_TYPE_Q8_0 && shared_gate->src[0]->type == GGML_TYPE_Q8_0 &&
             (weight->type == GGML_TYPE_Q4_K || weight->type == GGML_TYPE_IQ4_XS) &&
             shared_weight->ne[0] % QK8_0 == 0 &&

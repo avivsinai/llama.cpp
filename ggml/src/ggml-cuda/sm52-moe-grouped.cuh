@@ -161,6 +161,13 @@ static __global__ void mul_mat_vec_q45_k_sm52_moe_sorted(
         return;
     }
 
+    if constexpr (has_fusion && type == GGML_TYPE_Q4_K) {
+        if (fusion.shared_up != nullptr && blockIdx.y == gridDim.y - 1) {
+            sm52_run_shared_q8_0_glu<c_rows_per_warp>(vy, fusion, ncols_x, nrows_x, stride_col_y, row0, threadIdx.y);
+            return;
+        }
+    }
+
     const uint32_t slot = sorted_slots[blockIdx.y * ncols_dst + threadIdx.y];
     const uint32_t exp_u = slot >> 16;
     const uint32_t token_idx = (slot >> 8) & 0xFFu;
@@ -412,4 +419,149 @@ static __global__ void mul_mat_vec_q6_k_sm52_moe_sorted(
             dst_row[i] = tmp[i];
         }
     }
+}
+
+// Co-scheduled IQ4_XS MoE kernel (identical compute & regs to mul_mat_vec_iq4_xs_sm52_moe, 0-bit-diff!).
+template <int c_rows_per_warp, bool has_fusion>
+__launch_bounds__(256, 2)
+static __global__ void mul_mat_vec_iq4_xs_sm52_moe_sorted(
+        const void * __restrict__ vx, const void * __restrict__ vy,
+        const uint32_t * __restrict__ sorted_slots,
+        const ggml_cuda_mm_fusion_args_device fusion,
+        float * __restrict__ dst,
+        const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
+        const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
+        const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
+        const uint32_t ncols_dst) {
+    const uint32_t row0 = blockIdx.x * c_rows_per_warp;
+    if (row0 >= nrows_x || threadIdx.y >= ncols_dst) {
+        return;
+    }
+
+    if constexpr (has_fusion) {
+        if (fusion.shared_up != nullptr && blockIdx.y == gridDim.y - 1) {
+            sm52_run_shared_q8_0_glu<c_rows_per_warp>(vy, fusion, ncols_x, nrows_x, stride_col_y, row0, threadIdx.y);
+            return;
+        }
+    }
+
+    const uint32_t slot = sorted_slots[blockIdx.y * ncols_dst + threadIdx.y];
+    const uint32_t exp_u = slot >> 16;
+    const uint32_t token_idx = (slot >> 8) & 0xFFu;
+    const uint32_t channel_dst = slot & 0xFFu;
+
+    float * dst_row = dst + (size_t) channel_dst * stride_channel_dst + (size_t) token_idx * stride_col_dst + row0;
+    if (exp_u == 0xFFFFu) {
+        if (threadIdx.x < c_rows_per_warp && row0 + threadIdx.x < nrows_x) {
+            dst_row[threadIdx.x] = 0.0f;
+        }
+        return;
+    }
+
+    const uint32_t channel_x = exp_u;
+    const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
+
+    const block_iq4_xs * x_base = ((const block_iq4_xs *) vx) + (size_t) channel_x * stride_channel_x + (size_t) row0 * stride_row_x;
+    const block_iq4_xs * g_base = (has_fusion && fusion.gate)
+                                ? (((const block_iq4_xs *) fusion.gate) + (size_t) channel_x * stride_channel_x + (size_t) row0 * stride_row_x)
+                                : nullptr;
+    const block_q8_1 * y_base = ((const block_q8_1 *) vy) + (size_t) channel_y * stride_channel_y + (size_t) token_idx * stride_col_y;
+
+    const int nb   = (int) (ncols_x / QK_K);
+    const int kbx0 = (int) (threadIdx.x >> 3);
+    const int sub  = (int) (threadIdx.x & 7);
+    const int iqs  = sub << 2;
+
+    float tmp[c_rows_per_warp]      = {0.0f};
+    float tmp_gate[c_rows_per_warp] = {0.0f};
+    const bool full_tile = (row0 + c_rows_per_warp <= nrows_x);
+
+    for (int kbx = kbx0; kbx < nb; kbx += 4) {
+        const block_q8_1 * by = y_base + kbx * (QK_K / QK8_1) + sub;
+        const uint32_t * q8   = (const uint32_t *) by->qs;
+        int sumi_up[c_rows_per_warp]   = {0};
+        int sumi_gate[c_rows_per_warp] = {0};
+
+        const block_iq4_xs * xk = x_base + kbx;
+        const block_iq4_xs * gk = (has_fusion && g_base) ? (g_base + kbx) : nullptr;
+
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 500
+            const uint32_t u0 = __ldg(q8 + j + 0);
+            const uint32_t u1 = __ldg(q8 + j + 4);
+#else
+            const uint32_t u0 = q8[j + 0];
+            const uint32_t u1 = q8[j + 4];
+#endif
+            const sm52_u4_unpacked uy0 = sm52_unpack_s8x4(u0);
+            const sm52_u4_unpacked uy1 = sm52_unpack_s8x4(u1);
+
+#pragma unroll
+            for (int i = 0; i < c_rows_per_warp; ++i) {
+                if (full_tile || row0 + i < nrows_x) {
+                    const uint32_t * q4_up = (const uint32_t *) (xk + (size_t) i * stride_row_x)->qs;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 500
+                    const uint32_t aux_up = __ldg(q4_up + iqs + j);
+#else
+                    const uint32_t aux_up = q4_up[iqs + j];
+#endif
+                    sumi_up[i] = sm52_iq4xs_prepacked_dot_add(aux_up, uy0, uy1, sumi_up[i]);
+                    if constexpr (has_fusion) {
+                        if (gk) {
+                            const uint32_t * q4_gt = (const uint32_t *) (gk + (size_t) i * stride_row_x)->qs;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 500
+                            const uint32_t aux_gt = __ldg(q4_gt + iqs + j);
+#else
+                            const uint32_t aux_gt = q4_gt[iqs + j];
+#endif
+                            sumi_gate[i] = sm52_iq4xs_prepacked_dot_add(aux_gt, uy0, uy1, sumi_gate[i]);
+                        }
+                    }
+                }
+            }
+        }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 500
+        const float d8 = __low2float(__ldg(&by->ds));
+#else
+        const float d8 = __low2float(by->ds);
+#endif
+#pragma unroll
+        for (int i = 0; i < c_rows_per_warp; ++i) {
+            if (full_tile || row0 + i < nrows_x) {
+                float d_up;
+                int ls_up;
+                sm52_iq4xs_load_hdr(xk + (size_t) i * stride_row_x, sub, d_up, ls_up);
+                tmp[i] += (d_up * d8) * (float) (sumi_up[i] * ls_up);
+                if constexpr (has_fusion) {
+                    if (gk) {
+                        float d_gt;
+                        int ls_gt;
+                        sm52_iq4xs_load_hdr(gk + (size_t) i * stride_row_x, sub, d_gt, ls_gt);
+                        tmp_gate[i] += (d_gt * d8) * (float) (sumi_gate[i] * ls_gt);
+                    }
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int i = 0; i < c_rows_per_warp; ++i) {
+        tmp[i] = warp_reduce_sum<32>(tmp[i]);
+        if constexpr (has_fusion) {
+            if (g_base) {
+                tmp_gate[i] = warp_reduce_sum<32>(tmp_gate[i]);
+            }
+        }
+        if (threadIdx.x == 0 && row0 + i < nrows_x) {
+            float res = tmp[i];
+            if constexpr (has_fusion) {
+                const uint32_t bias_idx = channel_x * stride_channel_dst + row0 + i;
+                res = sm52_apply_glu_epilogue(res, tmp_gate[i], fusion, bias_idx);
+            }
+            dst_row[i] = res;
+        }
+    }
+    GGML_UNUSED_VARS(tmp_gate);
 }
