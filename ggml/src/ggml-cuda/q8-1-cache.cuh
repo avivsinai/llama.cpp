@@ -55,6 +55,7 @@ struct ggml_cuda_q8_1_cache {
     // Context-owned intra-graph MoE bitonic-sort slot cache (cleared on graph boundary,
     // concurrent streams, or any write overlapping ids->data; bypassed during CUDA graph capture).
     static constexpr int MOE_SORT_MAX_SLOTS = 64;
+    static constexpr int MOE_SORT_BUF_ELEMS = 2 * MOE_SORT_MAX_SLOTS + 4;
     uint32_t *          moe_sort_buf        = nullptr;
     const ggml_tensor * moe_sort_ids        = nullptr;
     const void *        moe_sort_ids_data   = nullptr;
@@ -405,7 +406,7 @@ struct ggml_cuda_q8_1_cache {
         }
         if (moe_sort_buf == nullptr) {
             ggml_cuda_set_device(device);
-            CUDA_CHECK(cudaMalloc(&moe_sort_buf, MOE_SORT_MAX_SLOTS * sizeof(uint32_t)));
+            CUDA_CHECK(cudaMalloc(&moe_sort_buf, MOE_SORT_BUF_ELEMS * sizeof(uint32_t)));
         }
     }
 
@@ -443,7 +444,7 @@ struct ggml_cuda_q8_1_cache {
             return nullptr;
         }
         ggml_cuda_set_device(device);
-        CUDA_CHECK(cudaMalloc(&moe_sort_buf, MOE_SORT_MAX_SLOTS * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&moe_sort_buf, MOE_SORT_BUF_ELEMS * sizeof(uint32_t)));
         return moe_sort_buf;
     }
 

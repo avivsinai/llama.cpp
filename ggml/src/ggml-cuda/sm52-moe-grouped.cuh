@@ -31,6 +31,7 @@ static inline int get_sm52_moe_grouped_mode() {
 }
 
 static constexpr int SM52_MOE_SORT_MAX_SLOTS = 64;
+static constexpr int SM52_MOE_SORT_BUF_ELEMS = 2 * SM52_MOE_SORT_MAX_SLOTS + 4;
 
 // Single-warp (32-thread) bitonic sort of up to 64 (expert_id, tok, ch) tuples.
 // Key encoding: (exp_key << 16) | (tok << 8) | ch, where exp_key = 0xFFFF for id < 0.
@@ -69,6 +70,21 @@ static __global__ void sm52_moe_sort_ids_kernel(
         if (tid < n_slots) {
             sorted_slots[tid] = k;
         }
+        // Emit compact unique-expert group table right after sorted_slots:
+        // sorted_slots[SM52_MOE_SORT_MAX_SLOTS] = n_groups
+        // sorted_slots[SM52_MOE_SORT_MAX_SLOTS + 1 + g] = (e0 << 16) | e1
+        const uint32_t prev_k = __shfl_up_sync(0xFFFFFFFFu, k, 1);
+        const bool is_start = (tid < n_slots) && (tid == 0u || (k >> 16) != (prev_k >> 16));
+        const uint32_t smask = __ballot_sync(0xFFFFFFFFu, is_start);
+        if (is_start) {
+            const uint32_t g = (uint32_t) __popc(smask & ((1u << tid) - 1u));
+            const uint32_t hi_mask = (tid < 31u) ? (smask & (~0u << (tid + 1u))) : 0u;
+            const uint32_t e1 = hi_mask ? (uint32_t) (__ffs(hi_mask) - 1) : n_slots;
+            sorted_slots[SM52_MOE_SORT_MAX_SLOTS + 1u + g] = (tid << 16) | e1;
+        }
+        if (tid == 0u) {
+            sorted_slots[SM52_MOE_SORT_MAX_SLOTS] = (uint32_t) __popc(smask);
+        }
     } else {
         // 64-element SMEM bitonic sort (21 stages across 32 threads).
         __shared__ uint32_t s[64];
@@ -100,6 +116,28 @@ static __global__ void sm52_moe_sort_ids_kernel(
         }
         if (tid + 32u < n_slots) {
             sorted_slots[tid + 32u] = s[tid + 32u];
+        }
+        const bool is_start_lo = (tid == 0u) || ((s[tid] >> 16) != (s[tid - 1u] >> 16));
+        const bool is_start_hi = (tid + 32u < n_slots) && ((s[tid + 32u] >> 16) != (s[tid + 31u] >> 16));
+        const uint32_t smask_lo = __ballot_sync(0xFFFFFFFFu, is_start_lo);
+        const uint32_t smask_hi = __ballot_sync(0xFFFFFFFFu, is_start_hi);
+        const uint32_t ng_lo = (uint32_t) __popc(smask_lo);
+        const uint32_t ng_hi = (uint32_t) __popc(smask_hi);
+        if (is_start_lo) {
+            const uint32_t g = (uint32_t) __popc(smask_lo & ((1u << tid) - 1u));
+            const uint32_t hi_in_lo = (tid < 31u) ? (smask_lo & (~0u << (tid + 1u))) : 0u;
+            const uint32_t e1 = hi_in_lo ? (uint32_t) (__ffs(hi_in_lo) - 1)
+                : (smask_hi ? (32u + (uint32_t) (__ffs(smask_hi) - 1)) : n_slots);
+            sorted_slots[SM52_MOE_SORT_MAX_SLOTS + 1u + g] = (tid << 16) | e1;
+        }
+        if (is_start_hi) {
+            const uint32_t g = ng_lo + (uint32_t) __popc(smask_hi & ((1u << tid) - 1u));
+            const uint32_t hi_in_hi = (tid < 31u) ? (smask_hi & (~0u << (tid + 1u))) : 0u;
+            const uint32_t e1 = hi_in_hi ? (32u + (uint32_t) (__ffs(hi_in_hi) - 1)) : n_slots;
+            sorted_slots[SM52_MOE_SORT_MAX_SLOTS + 1u + g] = ((tid + 32u) << 16) | e1;
+        }
+        if (tid == 0u) {
+            sorted_slots[SM52_MOE_SORT_MAX_SLOTS] = ng_lo + ng_hi;
         }
     }
 }
