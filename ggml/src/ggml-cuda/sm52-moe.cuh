@@ -741,7 +741,7 @@ static __global__ void mul_mat_vec_iq4_xs_sm52_moe(
         const block_iq4_xs * xk = x_base + kbx;
         const block_iq4_xs * gk = (has_fusion && g_base) ? (g_base + kbx) : nullptr;
 
-#pragma unroll
+#pragma unroll 1
         for (int j = 0; j < 4; ++j) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 500
             const uint32_t u0 = __ldg(q8 + j + 0);
