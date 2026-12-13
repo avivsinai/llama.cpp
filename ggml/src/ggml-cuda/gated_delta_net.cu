@@ -325,6 +325,17 @@ static inline bool ggml_cuda_sm52_gdn_f4_enabled() {
     return enabled;
 }
 
+static inline bool ggml_cuda_sm86_gdn_f4_enabled() {
+    static const bool enabled = []() {
+        const char * v = std::getenv("GGML_CUDA_SM86_GDN_F4");
+        if (!v || v[0] == '\0') {
+            return false;
+        }
+        return std::atoi(v) != 0;
+    }();
+    return enabled;
+}
+
 // Maxwell (sm_52) coalesced float4 16-lane Gated DeltaNet kernel (S_v = 128, !KDA):
 // - 2 columns per warp, 16 lanes per column, 2 x float4 (LDG.E.128 / STG.E.128) = 256B coalesced per instruction
 // - 1 KB shared-memory k/q cache per CTA (Warp 0 loads/norms k + computes scalar g/beta, Warp 1 loads/norms q)
@@ -578,10 +589,13 @@ static void launch_gated_delta_net(
     const uint3 rq3_magic   = init_fastdiv_values(rq3);
 
     if constexpr (!KDA) {
+        const bool gdn_f4_arch_ok =
+            GGML_CUDA_CC_IS_NVIDIA(cc) &&
+            ((cc < GGML_CUDA_CC_VOLTA && ggml_cuda_sm52_gdn_f4_enabled()) ||
+             (cc >= GGML_CUDA_CC_TURING && ggml_cuda_sm86_gdn_f4_enabled()));
         const bool sm52_f4_ok =
             S_v == 128 && warp_size == 32 &&
-            GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_VOLTA &&
-            ggml_cuda_sm52_gdn_f4_enabled() &&
+            gdn_f4_arch_ok &&
             ((uintptr_t) s_d & 15u) == 0u && ((uintptr_t) state_d & 15u) == 0u &&
             ((uintptr_t) q_d & 15u) == 0u && ((uintptr_t) k_d & 15u) == 0u &&
             (sq1 & 3) == 0 && (sq2 & 3) == 0 && (sq3 & 3) == 0 &&

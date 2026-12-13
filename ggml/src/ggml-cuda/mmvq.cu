@@ -4118,6 +4118,9 @@ void ggml_cuda_mul_mat_vec_q(
         GGML_ASSERT(  ids || dst->ne[1] == 1 ||
             (cc < GGML_CUDA_CC_VOLTA && src0->type == GGML_TYPE_Q8_0 && fusion->gate != nullptr &&
              !fusion->x_bias && !fusion->gate_bias && dst->ne[1] <= MMVQ_MAX_BATCH_SIZE) ||
+            (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_TURING && src0->type == GGML_TYPE_Q8_0 &&
+             fusion->gate != nullptr && !fusion->x_bias && !fusion->gate_bias &&
+             !fusion->x_scale && !fusion->gate_scale && dst->ne[1] <= MMVQ_MAX_BATCH_SIZE) ||
             (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_TURING && fusion->gate != nullptr &&
              !fusion->x_scale && !fusion->gate_scale && dst->ne[1] <= 4 &&
              (src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_Q4_K ||
@@ -4449,14 +4452,14 @@ void ggml_cuda_mul_mat_vec_q(
         }
     }
 
-    // Native Turing/Ampere+ (sm_86) 128-bit (int4) Planar Q8_0 __dp4a MMVQ (unfused n=1..8 & fused n=1..4).
+    // Native Turing/Ampere+ (sm_86) 128-bit (int4) Planar Q8_0 __dp4a MMVQ (unfused & fused n=1..8).
     if (!ids && src0->type == GGML_TYPE_Q8_0 &&
         ne02 == 1 && ne03 == 1 &&
         ncols_dst >= 1 && ncols_dst <= 8 &&
         GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[ctx.device].cc) &&
         ggml_cuda_info().devices[ctx.device].cc >= GGML_CUDA_CC_TURING &&
         (!fusion || (!fusion->shared_up && !fusion->x_scale && !fusion->gate_scale &&
-                     (ncols_dst == 1 || (ncols_dst <= 4 && fusion->gate != nullptr && !fusion->x_bias && !fusion->gate_bias)))) &&
+                     (ncols_dst == 1 || (ncols_dst <= MMVQ_MAX_BATCH_SIZE && fusion->gate != nullptr && !fusion->x_bias && !fusion->gate_bias)))) &&
         ggml_cuda_planar_q8_0_eligible(src0, ctx.device) &&
         (!fusion || !fusion->gate || ggml_cuda_planar_q8_0_eligible(fusion->gate, ctx.device)) &&
         ggml_cuda_planar_q8_0_maybe_repack(src0, ctx.device, stream) &&
@@ -4539,7 +4542,7 @@ void ggml_cuda_mul_mat_vec_q(
         auto dispatch_sm86 = [&](auto n_tag) {
             constexpr int n = decltype(n_tag)::value;
             if (fusion != nullptr) {
-                if constexpr (n <= 4) {
+                if constexpr (n <= MMVQ_MAX_BATCH_SIZE) {
                     if ((sm86_planar_v2 & 2) && ne01 <= 512 && nb_q8_sm86 >= 64) {
                         if (nb_q8_sm86 >= 256) {
                             launch_sm86_fused_ksplit(n_tag, std::integral_constant<int, 8>{});
@@ -5008,7 +5011,8 @@ void ggml_cuda_mul_mat_vec_q(
         src0->ne[2] <= 65534 &&
         ncols_dst * nchannels_dst <= SM52_MOE_SORT_MAX_SLOTS &&
         (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K ||
-         src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_Q8_0)) {
+         src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_Q8_0 ||
+         src0->type == GGML_TYPE_IQ4_XS)) {
         const int cc = ggml_cuda_info().devices[ctx.device].cc;
         static const bool sm86_moe_sorted = []() {
             const char * v = std::getenv("GGML_CUDA_SM86_MOE_SORTED");
@@ -5017,7 +5021,15 @@ void ggml_cuda_mul_mat_vec_q(
             }
             return std::atoi(v) != 0;
         }();
-        if (sm86_moe_sorted && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_VOLTA) {
+        static const bool sm86_moe_sorted_iq4xs = []() {
+            const char * v = std::getenv("GGML_CUDA_SM86_MOE_SORTED_IQ4XS");
+            if (!v || v[0] == '\0') {
+                return false;
+            }
+            return std::atoi(v) != 0;
+        }();
+        if (sm86_moe_sorted && (src0->type != GGML_TYPE_IQ4_XS || sm86_moe_sorted_iq4xs) &&
+            GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_VOLTA) {
             const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
             const uint3 nchannels_y_fd = init_fastdiv_values((uint32_t) nchannels_y);
             const bool has_f = fusion != nullptr;
@@ -5122,6 +5134,14 @@ void ggml_cuda_mul_mat_vec_q(
                         if (fusion->shared_gate) ggml_cuda_planar_unrepack_and_exclude(fusion->shared_gate, ctx.device, stream);
                     }
                     mul_mat_vec_q_moe_launch<GGML_TYPE_Q8_0>(
+                        src0->data, src1_q8_1_ptr, ids_d, fusion_local, dst_d,
+                        (uint32_t) ne00, nchannels_y_fd, (uint32_t) ne01,
+                        (uint32_t) s01, (uint32_t) stride_col_y, (uint32_t) stride_col_dst,
+                        (uint32_t) s02, (uint32_t) stride_channel_y, (uint32_t) stride_channel_dst,
+                        (uint32_t) ncols_dst, (uint32_t) ids_stride, warp_size, (int) nchannels_dst, stream, sorted_slots_d);
+                    return;
+                case GGML_TYPE_IQ4_XS:
+                    mul_mat_vec_q_moe_launch<GGML_TYPE_IQ4_XS>(
                         src0->data, src1_q8_1_ptr, ids_d, fusion_local, dst_d,
                         (uint32_t) ne00, nchannels_y_fd, (uint32_t) ne01,
                         (uint32_t) s01, (uint32_t) stride_col_y, (uint32_t) stride_col_dst,
