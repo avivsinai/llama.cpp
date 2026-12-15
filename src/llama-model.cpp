@@ -1,4 +1,5 @@
 #include "llama-model.h"
+#include "llama-mtp-draft-vocab.h"
 
 #include "llama-arch.h"
 #include "llama-ext.h"
@@ -2410,25 +2411,7 @@ void llama_model_base::load_tensors_mtp_draft_vocab() {
     }
     ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
-    // Copy contiguous runs of rows from output -> output_mtp via host staging
-    const size_t row_bytes = ggml_row_size(output->type, output->ne[0]);
-    const size_t chunk_rows = 4096;
-    std::vector<uint8_t> stage(chunk_rows * row_bytes);
-
-    size_t dst_row = 0;
-    while (dst_row < output_mtp_ids.size()) {
-        const llama_token src_start = output_mtp_ids[dst_row];
-        size_t run = 1;
-        while (dst_row + run < output_mtp_ids.size() &&
-               run < chunk_rows &&
-               output_mtp_ids[dst_row + run] == src_start + (llama_token) run) {
-            run++;
-        }
-        const size_t nbytes = run * row_bytes;
-        ggml_backend_tensor_get(output, stage.data(), (size_t) src_start * row_bytes, nbytes);
-        ggml_backend_tensor_set(mtp_out, stage.data(), dst_row * row_bytes, nbytes);
-        dst_row += run;
-    }
+    llama_copy_mtp_draft_rows(output, mtp_out, output_mtp_ids, split_mode());
 
     std::vector<ggml_backend_buffer_ptr> buffers;
     buffers.emplace_back(std::move(buffer));

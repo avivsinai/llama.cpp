@@ -371,6 +371,9 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
     target_include_directories(test-metal-graph-optimize PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-metal)
 endif()
 
+llama_build_and_test(test-mtp-draft-vocab.cpp LINK ggml)
+target_include_directories(test-mtp-draft-vocab PRIVATE ../include)
+
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 
 # the internal ops of the MoE expert cache, on the devices that have them
