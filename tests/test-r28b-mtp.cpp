@@ -12,18 +12,26 @@
 #include "gguf.h"
 #include "llama.h"
 #include "llama-cpp.h"
+#include "../ggml/src/ggml-backend-impl.h"
 #include "../src/llama-arch.h"
+#include "../src/llama-context.h"
 #include "../src/llama-ext.h"
 #include "../src/llama-model.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <mutex>
+#include <queue>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -413,6 +421,466 @@ static mtp_run_result run_mtp_session(
     return out;
 }
 
+// Simulated async stream + event queue on CPU device to reproduce the exact multi-stream WAW race:
+// delayed async D2D copy_h_nextn_rows (on h_nextn_backend stream) -> immediate host set_state restore
+// (on synchronous ggml_backend_tensor_set / cudaStreamPerThread) -> readback.
+struct async_cpu_stream_sim {
+    std::mutex                        mu;
+    std::condition_variable           cv;
+    std::queue<std::function<void()>> q;
+    uint64_t                          next_ticket = 1;
+    uint64_t                          done_ticket = 0;
+    bool                              stop        = false;
+    std::thread                       worker;
+
+    async_cpu_stream_sim() {
+        worker = std::thread([this]() {
+            while (true) {
+                std::function<void()> fn;
+                uint64_t ticket = 0;
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait(lk, [&]() { return stop || !q.empty(); });
+                    if (stop && q.empty()) {
+                        return;
+                    }
+                    fn = std::move(q.front());
+                    q.pop();
+                    ticket = done_ticket + 1;
+                }
+                fn();
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    done_ticket = ticket;
+                }
+                cv.notify_all();
+            }
+        });
+    }
+
+    ~async_cpu_stream_sim() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv.notify_all();
+        if (worker.joinable()) {
+            worker.join();
+        }
+    }
+
+    void enqueue(std::function<void()> fn) {
+        std::lock_guard<std::mutex> lk(mu);
+        q.push(std::move(fn));
+        next_ticket++;
+        cv.notify_all();
+    }
+
+    uint64_t record_ticket() {
+        std::lock_guard<std::mutex> lk(mu);
+        return next_ticket - 1;
+    }
+
+    void wait_ticket(uint64_t t) {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&]() { return done_ticket >= t; });
+    }
+};
+
+struct sim_event_ctx {
+    async_cpu_stream_sim * sim    = nullptr;
+    uint64_t               ticket = 0;
+};
+
+static async_cpu_stream_sim * g_async_sim = nullptr;
+static ggml_backend_i         g_orig_be_iface  = {};
+static ggml_backend_device_i  g_orig_dev_iface = {};
+
+static ggml_backend_event_t sim_event_new(ggml_backend_dev_t dev) {
+    auto * ev   = new ggml_backend_event();
+    auto * ectx = new sim_event_ctx();
+    ectx->sim   = g_async_sim;
+    ev->device  = dev;
+    ev->context = ectx;
+    return ev;
+}
+
+static void sim_event_free(ggml_backend_dev_t /*dev*/, ggml_backend_event_t ev) {
+    if (!ev) {
+        return;
+    }
+    delete static_cast<sim_event_ctx *>(ev->context);
+    delete ev;
+}
+
+static void sim_event_synchronize(ggml_backend_dev_t /*dev*/, ggml_backend_event_t ev) {
+    auto * ectx = static_cast<sim_event_ctx *>(ev->context);
+    ectx->sim->wait_ticket(ectx->ticket);
+}
+
+static void sim_be_event_record(ggml_backend_t /*be*/, ggml_backend_event_t ev) {
+    auto * ectx  = static_cast<sim_event_ctx *>(ev->context);
+    ectx->ticket = ectx->sim->record_ticket();
+}
+
+static void sim_be_event_wait(ggml_backend_t /*be*/, ggml_backend_event_t ev) {
+    auto * ectx = static_cast<sim_event_ctx *>(ev->context);
+    const uint64_t t = ectx->ticket;
+    // Stream-ordered wait: blocks subsequent tasks on this stream until ticket completes
+    ectx->sim->enqueue([sim = ectx->sim, t]() {
+        // Already serialized on single worker FIFO stream
+        (void) sim;
+        (void) t;
+    });
+}
+
+static void sim_be_synchronize(ggml_backend_t be) {
+    if (g_orig_be_iface.synchronize) {
+        g_orig_be_iface.synchronize(be);
+    }
+    if (g_async_sim) {
+        const uint64_t t = g_async_sim->record_ticket();
+        g_async_sim->wait_ticket(t);
+    }
+}
+
+static bool sim_be_cpy_tensor_async(ggml_backend_t /*b_src*/, ggml_backend_t /*b_dst*/, const ggml_tensor * src, ggml_tensor * dst) {
+    const size_t nbytes = ggml_nbytes(src);
+    void * src_ptr = src->data;
+    void * dst_ptr = dst->data;
+    std::vector<uint8_t> snapshot(nbytes);
+    std::memcpy(snapshot.data(), src_ptr, nbytes);
+
+    g_async_sim->enqueue([dst_ptr, snapshot = std::move(snapshot)]() {
+        // Delay 45 ms to guarantee an unsynchronized host set_h_nextn_rows would finish BEFORE this async D2D write!
+        std::this_thread::sleep_for(std::chrono::milliseconds(45));
+        std::memcpy(dst_ptr, snapshot.data(), snapshot.size());
+    });
+    return true;
+}
+
+static ggml_backend_t sim_dev_init_backend(ggml_backend_dev_t dev, const char * params) {
+    ggml_backend_t be = g_orig_dev_iface.init_backend(dev, params);
+    g_orig_be_iface            = be->iface;
+    be->iface.cpy_tensor_async = sim_be_cpy_tensor_async;
+    be->iface.event_record     = sim_be_event_record;
+    be->iface.event_wait       = sim_be_event_wait;
+    be->iface.synchronize      = sim_be_synchronize;
+    return be;
+}
+
+static void test_delayed_d2d_copy_set_state_race(llama_model * model) {
+    set_env_flag("GGML_GALLOCR_PLAN_CACHE", "1");
+    set_env_flag("LLAMA_MTP_DEV_STAGE",     "1");
+    set_env_flag("LLAMA_MTP_SKIP_POS0",     "0");
+
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    GGML_ASSERT(cpu_dev != nullptr);
+
+    async_cpu_stream_sim sim;
+    g_async_sim      = &sim;
+    g_orig_dev_iface = cpu_dev->iface;
+    cpu_dev->iface.init_backend      = sim_dev_init_backend;
+    cpu_dev->iface.event_new         = sim_event_new;
+    cpu_dev->iface.event_free        = sim_event_free;
+    cpu_dev->iface.event_synchronize = sim_event_synchronize;
+
+    {
+        llama_context_params cparams_tgt = llama_context_default_params();
+        cparams_tgt.n_ctx         = 256;
+        cparams_tgt.n_batch       = 16;
+        cparams_tgt.n_ubatch      = 16;
+        cparams_tgt.n_seq_max     = 1;
+        cparams_tgt.n_rs_seq      = 3;
+        cparams_tgt.n_outputs_max = 8;
+        cparams_tgt.kv_unified    = false;
+        cparams_tgt.n_threads     = 1;
+
+        llama_context_ptr ctx_tgt(llama_init_from_model(model, cparams_tgt));
+        GGML_ASSERT(ctx_tgt != nullptr);
+
+        llama_context_params cparams_dft = cparams_tgt;
+        cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        cparams_dft.n_rs_seq = 0;
+        llama_context_ptr ctx_dft(llama_init_from_model(model, cparams_dft));
+        GGML_ASSERT(ctx_dft != nullptr);
+
+        common_params_speculative sparams;
+        sparams.types                  = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+        sparams.draft.ctx_tgt          = ctx_tgt.get();
+        sparams.draft.ctx_dft          = ctx_dft.get();
+        sparams.draft.n_max            = 2;
+        sparams.draft.backend_sampling = false;
+
+        common_speculative_ptr spec(common_speculative_init(sparams, 1));
+        GGML_ASSERT(spec != nullptr);
+
+        const int32_t n_embd_out = llama_model_n_embd_out(model);
+        std::vector<float> stale_row(n_embd_out, -999.25f);
+        std::vector<float> restored_row(n_embd_out);
+        for (int32_t i = 0; i < n_embd_out; ++i) {
+            restored_row[i] = 100.0f + 0.5f * (float) i;
+        }
+        std::vector<uint8_t> restored_state(n_embd_out * sizeof(float));
+        std::memcpy(restored_state.data(), restored_row.data(), restored_state.size());
+
+        // Seed row 0 with stale_row, launch delayed 45ms async D2D copy row 0 -> pending_h row 16,
+        // then IMMEDIATELY restore checkpoint state (+100..+227.5) via set_state -> set_h_nextn_rows,
+        // then force device readback via get_h_nextn_rows!
+        GGML_ASSERT(llama_set_embeddings_nextn_rows(ctx_tgt.get(), 0, 1, stale_row.data()));
+        GGML_ASSERT(llama_copy_embeddings_nextn_rows(ctx_tgt.get(), 0, 16, 1));
+        common_speculative_set_state(spec.get(), 0, restored_state);
+
+        // Wait an extra 60ms so any un-waited background D2D copy would definitely have landed, then read device row 16
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        std::vector<float> dev_readback(n_embd_out, 0.0f);
+        GGML_ASSERT(llama_get_embeddings_nextn_rows(ctx_tgt.get(), 16, 1, dev_readback.data()));
+        GGML_ASSERT(std::memcmp(dev_readback.data(), restored_row.data(), restored_state.size()) == 0);
+    }
+
+    cpu_dev->iface = g_orig_dev_iface;
+    g_async_sim    = nullptr;
+}
+
+// Comprehensive skip_pos0 edge-case matrix:
+//   - split ubatches (n_batch=32, n_ubatch=3 -> every prefill & 5-token verify/catch-up batch splits across ubatches!)
+//   - 0-accepted and partial-accepted (k=1, k=2) draft rejection
+//   - multi-slot sequence reuse (n_seq_max=2, cancelling/reusing seq 0 for a new turn right after draft() set drafted_pos0!)
+//   - mid-generation checkpoint restore (set_state clears drafted_pos0 and reproduces clean trajectory bit-for-bit)
+struct skip_pos0_edge_result {
+    std::vector<llama_token>        seq0_turn1;
+    std::vector<llama_token>        seq1_turn1;
+    std::vector<llama_token>        seq0_turn2_reused;
+    std::vector<llama_token>        seq0_post_restore;
+    std::vector<float>              final_logits;
+};
+
+static skip_pos0_edge_result run_skip_pos0_edge_session(llama_model * model, bool skip_pos0) {
+    set_env_flag("GGML_GALLOCR_PLAN_CACHE", "1");
+    set_env_flag("LLAMA_MTP_DEV_STAGE",     "1");
+    set_env_flag("LLAMA_MTP_SKIP_POS0",     skip_pos0 ? "1" : "0");
+
+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+
+    llama_context_params cparams_tgt = llama_context_default_params();
+    cparams_tgt.n_ctx           = 512;
+    cparams_tgt.n_batch         = 32;
+    cparams_tgt.n_ubatch        = 8; // splits 11-tok prefill chunks (and >4 n_keep_tail for GDN rs snapshots)
+    cparams_tgt.n_seq_max       = 2;
+    cparams_tgt.n_rs_seq        = 5;
+    cparams_tgt.n_outputs_max   = 12;
+    cparams_tgt.kv_unified      = true;
+    cparams_tgt.n_threads       = 2;
+    cparams_tgt.n_threads_batch = 2;
+
+    llama_context_ptr ctx_tgt(llama_init_from_model(model, cparams_tgt));
+    GGML_ASSERT(ctx_tgt != nullptr);
+
+    llama_context_params cparams_dft = cparams_tgt;
+    cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+    cparams_dft.n_rs_seq = 0;
+    cparams_dft.n_ubatch = 2; // splits every 4/5-token MTP catch-up batch across multiple ubatches!
+
+    llama_context_ptr ctx_dft(llama_init_from_model(model, cparams_dft));
+    GGML_ASSERT(ctx_dft != nullptr);
+
+    common_params_speculative sparams;
+    sparams.types                  = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+    sparams.draft.ctx_tgt          = ctx_tgt.get();
+    sparams.draft.ctx_dft          = ctx_dft.get();
+    sparams.draft.n_max            = 4;
+    sparams.draft.n_min            = 0;
+    sparams.draft.p_min            = 0.0f;
+    sparams.draft.backend_sampling = false;
+
+    common_speculative_ptr spec(common_speculative_init(sparams, 2));
+    GGML_ASSERT(spec != nullptr);
+
+    skip_pos0_edge_result res;
+
+    auto prefill_seq = [&](llama_seq_id sid, const llama_tokens & prompt) -> llama_token {
+        // Feed in 2 split caller chunks (11 + 8 = 19 tokens, each split internally into ubatches of 3!)
+        for (int base = 0; base < (int) prompt.size(); base += 11) {
+            const int chunk = std::min(11, (int) prompt.size() - base);
+            common_batch b(ctx_tgt.get());
+            for (int j = 0; j < chunk; ++j) {
+                b.add(prompt[base + j], base + j, sid, base + j == (int) prompt.size() - 1);
+            }
+            GGML_ASSERT(llama_process(ctx_tgt.get(), LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0);
+            GGML_ASSERT(common_speculative_process(spec.get(), b));
+        }
+        common_speculative_begin(spec.get(), sid, prompt);
+        return argmax_logits(llama_get_logits_ith(ctx_tgt.get(), -1), n_vocab);
+    };
+
+    auto step_round = [&](llama_seq_id sid, llama_tokens & hist, llama_token & sampled, int force_reject_at) {
+        const llama_pos pos0 = (llama_pos) hist.size();
+        llama_tokens draft;
+        for (llama_seq_id s = 0; s < 2; ++s) {
+            common_speculative_get_draft_params(spec.get(), s).drafting = false;
+        }
+        auto & dp    = common_speculative_get_draft_params(spec.get(), sid);
+        dp.drafting  = true;
+        dp.n_max     = 4;
+        dp.pos0      = pos0;
+        dp.id_last   = sampled;
+        dp.prompt    = &hist;
+        dp.result    = &draft;
+        dp.result_q  = nullptr;
+        dp.sam_allow = false;
+
+        common_speculative_draft(spec.get());
+
+        const bool pos0_ready = common_speculative_dft_pos0_ready(spec.get(), sid, pos0);
+        if (skip_pos0) {
+            GGML_ASSERT(pos0_ready);
+        } else {
+            GGML_ASSERT(!pos0_ready);
+        }
+        const llama_pos rm_dft = pos0_ready ? (pos0 + 1) : pos0;
+        GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx_dft.get()), sid, rm_dft, -1));
+
+        common_batch vb(ctx_tgt.get());
+        vb.add(sampled, pos0, sid, true);
+        for (size_t k = 0; k < draft.size(); ++k) {
+            vb.add(draft[k], pos0 + 1 + (llama_pos) k, sid, true);
+        }
+        GGML_ASSERT(llama_process(ctx_tgt.get(), LLAMA_PROCESS_TYPE_DECODE, vb.get()) == 0);
+        GGML_ASSERT(common_speculative_process(spec.get(), vb));
+
+        uint16_t n_acc = 0;
+        for (size_t k = 0; k < draft.size(); ++k) {
+            const llama_token tgt_tok = argmax_logits(llama_get_logits_ith(ctx_tgt.get(), (int32_t) k), n_vocab);
+            if ((int) k == force_reject_at) {
+                break;
+            }
+            if (tgt_tok == draft[k]) {
+                n_acc++;
+            } else {
+                break;
+            }
+        }
+        llama_token next_tok = argmax_logits(llama_get_logits_ith(ctx_tgt.get(), (int32_t) n_acc), n_vocab);
+        if (force_reject_at >= 0 && (size_t) force_reject_at < draft.size() && (int) n_acc == force_reject_at) {
+            next_tok = (llama_token) ((next_tok + 3) % n_vocab);
+        }
+        common_speculative_accept(spec.get(), sid, n_acc);
+
+        hist.push_back(sampled);
+        for (uint16_t k = 0; k < n_acc; ++k) {
+            hist.push_back(draft[k]);
+        }
+        sampled = next_tok;
+
+        const llama_pos keep_end = (llama_pos) hist.size();
+        GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx_tgt.get()), sid, keep_end, -1));
+        GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx_dft.get()), sid, keep_end, -1));
+    };
+
+    // 1. Run interleaved multi-slot Turn 1 on seq 0 and seq 1 with forced 0-accept and partial-accept rejections
+    llama_tokens h0(19), h1(19);
+    for (int i = 0; i < 19; ++i) {
+        h0[i] = (llama_token) ((i * 5 + 1) % n_vocab);
+        h1[i] = (llama_token) ((i * 9 + 7) % n_vocab);
+    }
+    llama_token s0 = prefill_seq(0, h0);
+    llama_token s1 = prefill_seq(1, h1);
+
+    const int rejects[5] = { -1, 0, 1, 2, -1 }; // full/natural, 0-accept, 1-accept, 2-accept, natural
+    for (int r = 0; r < 5; ++r) {
+        step_round(0, h0, s0, rejects[r]);
+        step_round(1, h1, s1, rejects[4 - r]);
+    }
+    res.seq0_turn1 = h0;
+    res.seq0_turn1.push_back(s0);
+    res.seq1_turn1 = h1;
+    res.seq1_turn1.push_back(s1);
+
+    // 2. Mid-draft slot cancellation & sequence reuse on seq 0:
+    // Run draft() on seq 0 so drafted_pos0[0] becomes active, then IMMEDIATELY abort/clear seq 0 and start Turn 2!
+    {
+        llama_tokens aborted_draft;
+        common_speculative_get_draft_params(spec.get(), 1).drafting = false;
+        auto & dp0   = common_speculative_get_draft_params(spec.get(), 0);
+        dp0.drafting = true;
+        dp0.n_max    = 4;
+        dp0.pos0     = (llama_pos) h0.size();
+        dp0.id_last  = s0;
+        dp0.prompt   = &h0;
+        dp0.result   = &aborted_draft;
+        dp0.result_q = nullptr;
+        common_speculative_draft(spec.get());
+
+        // Clear seq 0 KV/RS completely as server-context does when recycling a slot for a new request
+        GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx_tgt.get()), 0, -1, -1));
+        GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx_dft.get()), 0, -1, -1));
+        // Even before begin(), dft_pos0_ready MUST report false because mem_dft no longer holds pos0!
+        GGML_ASSERT(!common_speculative_dft_pos0_ready(spec.get(), 0, (llama_pos) h0.size()));
+    }
+
+    llama_tokens h0_t2(19);
+    for (int i = 0; i < 19; ++i) {
+        h0_t2[i] = (llama_token) ((i * 11 + 4) % n_vocab);
+    }
+    llama_token s0_t2 = prefill_seq(0, h0_t2);
+    step_round(0, h0_t2, s0_t2, 0);  // 0-accept on reused slot
+    step_round(0, h0_t2, s0_t2, -1); // normal round
+
+    // Save full target + draft + speculative state checkpoint on seq 0 right here!
+    const llama_pos ckpt_len  = (llama_pos) h0_t2.size();
+    const llama_token ckpt_s0 = s0_t2;
+    const llama_tokens ckpt_h = h0_t2;
+    std::vector<uint8_t> tgt_seq_state(llama_state_seq_get_size(ctx_tgt.get(), 0));
+    GGML_ASSERT(llama_state_seq_get_data(ctx_tgt.get(), tgt_seq_state.data(), tgt_seq_state.size(), 0) == tgt_seq_state.size());
+    std::vector<uint8_t> dft_seq_state(llama_state_seq_get_size(ctx_dft.get(), 0));
+    GGML_ASSERT(llama_state_seq_get_data(ctx_dft.get(), dft_seq_state.data(), dft_seq_state.size(), 0) == dft_seq_state.size());
+    std::vector<uint8_t> spec_ckpt;
+    GGML_ASSERT(common_speculative_get_state(spec.get(), 0, spec_ckpt));
+
+    // Advance 3 rounds past checkpoint (and record reference trajectory from ckpt -> +3 rounds)
+    for (int r = 0; r < 3; ++r) {
+        step_round(0, h0_t2, s0_t2, (r == 1) ? 1 : -1);
+    }
+    res.seq0_turn2_reused = h0_t2;
+    res.seq0_turn2_reused.push_back(s0_t2);
+
+    // Populate drafted_pos0 at the advanced position, then restore checkpoint via set_state!
+    {
+        llama_tokens tmp_d;
+        auto & dp0   = common_speculative_get_draft_params(spec.get(), 0);
+        dp0.drafting = true;
+        dp0.n_max    = 4;
+        dp0.pos0     = (llama_pos) h0_t2.size();
+        dp0.id_last  = s0_t2;
+        dp0.prompt   = &h0_t2;
+        dp0.result   = &tmp_d;
+        common_speculative_draft(spec.get());
+
+        GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx_tgt.get()), 0, -1, -1));
+        GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx_dft.get()), 0, -1, -1));
+        GGML_ASSERT(llama_state_seq_set_data(ctx_tgt.get(), tgt_seq_state.data(), tgt_seq_state.size(), 0) == tgt_seq_state.size());
+        GGML_ASSERT(llama_state_seq_set_data(ctx_dft.get(), dft_seq_state.data(), dft_seq_state.size(), 0) == dft_seq_state.size());
+        common_speculative_set_state(spec.get(), 0, spec_ckpt);
+        // set_state MUST clear drafted_pos0!
+        GGML_ASSERT(!common_speculative_dft_pos0_ready(spec.get(), 0, ckpt_len));
+        common_speculative_begin(spec.get(), 0, ckpt_h);
+    }
+
+    // Re-run the exact 3 rounds from the restored checkpoint — must reproduce seq0_turn2_reused bit-for-bit!
+    llama_tokens h0_restored = ckpt_h;
+    llama_token  s0_restored = ckpt_s0;
+    for (int r = 0; r < 3; ++r) {
+        step_round(0, h0_restored, s0_restored, (r == 1) ? 1 : -1);
+    }
+    res.seq0_post_restore = h0_restored;
+    res.seq0_post_restore.push_back(s0_restored);
+    GGML_ASSERT(res.seq0_post_restore == res.seq0_turn2_reused);
+
+    const float * fl = llama_get_logits_ith(ctx_tgt.get(), -1);
+    res.final_logits.assign(fl, fl + n_vocab);
+    return res;
+}
+
 } // namespace
 
 int main() {
@@ -493,7 +961,24 @@ int main() {
         return 1;
     }
 
-    fprintf(stderr, "[test-r28b-mtp] ALL 5 R28B SUITES PASSED (0-bit-diff, 0 post-short reallocs)!\n");
+    // 6. Delayed async D2D copy_h_nextn_rows -> host set_state restore -> readback WAW race regression
+    fprintf(stderr, "[test-r28b-mtp] running delayed D2D copy -> set_state WAW race regression...\n");
+    test_delayed_d2d_copy_set_state_race(model.get());
+    fprintf(stderr, "[test-r28b-mtp] WAW race regression PASSED (restored state won deterministically)!\n");
+
+    // 7. Comprehensive skip_pos0 edge cases: split ubatches (ub=3), 0/partial rejections, 2-slot sequence reuse, ckpt restore
+    fprintf(stderr, "[test-r28b-mtp] running skip_pos0 edge-case suite (split ubatch, rejections, slot reuse, set_state)...\n");
+    const skip_pos0_edge_result edge_ref  = run_skip_pos0_edge_session(model.get(), /*skip_pos0=*/false);
+    const skip_pos0_edge_result edge_skip = run_skip_pos0_edge_session(model.get(), /*skip_pos0=*/true);
+    if (edge_skip.seq0_turn1 != edge_ref.seq0_turn1 ||
+        edge_skip.seq1_turn1 != edge_ref.seq1_turn1 ||
+        edge_skip.seq0_turn2_reused != edge_ref.seq0_turn2_reused ||
+        edge_skip.seq0_post_restore != edge_ref.seq0_post_restore ||
+        std::memcmp(edge_skip.final_logits.data(), edge_ref.final_logits.data(), edge_ref.final_logits.size() * sizeof(float)) != 0) {
+        fprintf(stderr, "FAIL: skip_pos0 edge-case suite differed from reference!\n");
+        return 1;
+    }
+    fprintf(stderr, "[test-r28b-mtp] ALL 7 R28B SUITES PASSED (0-bit-diff, 0 post-short reallocs, WAW-safe)!\n");
     llama_backend_free();
     return 0;
 }

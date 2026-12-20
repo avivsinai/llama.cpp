@@ -2274,6 +2274,7 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     }
 
     // allocate graph
+    bool plan_cache_missed = false;
     if (ggml_gallocr_plan_cache_is_enabled(sched->galloc)) {
         bool plan_switched = false;
         const int plan_idx = ggml_gallocr_find_plan_n(
@@ -2288,9 +2289,10 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
                 return true;
             }
         }
+        plan_cache_missed = true;
     }
 
-    if (backend_ids_changed || !ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
+    if (plan_cache_missed || backend_ids_changed || !ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: failed to allocate graph, reserving (backend_ids_changed = %d)\n", __func__, backend_ids_changed);
 #endif

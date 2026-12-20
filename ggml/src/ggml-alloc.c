@@ -479,6 +479,7 @@ struct hash_node {
     int buffer_id;
     struct buffer_address addr;
     bool allocated;
+    uint8_t inplace_src_idx1; // 0 = none, 1 + i = reused node->src[i] (or its view_src) in-place
 };
 
 struct tensor_alloc {
@@ -496,18 +497,40 @@ struct node_alloc {
     struct tensor_alloc src[GGML_MAX_SRC];
 };
 
+struct plan_tensor_sig {
+    int32_t  canon_id;          // -1 if NULL, else sequential canonical tensor ID in graph traversal
+    int32_t  view_src_id;       // -1 if not a view, else canonical tensor ID of t->view_src
+    int32_t  op;                // (int32_t) t->op
+    uint32_t flags;             // (uint32_t) t->flags (INPUT, OUTPUT, PARAM, LOSS, ...)
+    uint32_t view_src_flags;    // (uint32_t) t->view_src->flags when t->view_src != NULL
+    uint8_t  ext_mask;          // bit 0: t->data != NULL, bit 1: t->buffer != NULL
+    uint8_t  view_src_ext_mask; // bit 0: view_src->data != NULL, bit 1: view_src->buffer != NULL
+    uint8_t  can_inplace;       // ggml_op_can_inplace(t->op) ? 1 : 0
+    uint8_t  view_offs_zero;    // (t->view_src != NULL && t->view_offs == 0) ? 1 : 0
+    size_t   view_src_size_max; // gallocr size_max of t->view_src if gallocr-owned (0 if external or non-view)
+};
+
+struct plan_node_sig {
+    struct plan_tensor_sig dst;
+    struct plan_tensor_sig src[GGML_MAX_SRC];
+    int8_t                 inplace_src_idx; // -1 if dst did not reuse any src[j] (or src[j]->view_src) in-place, else j
+    uint8_t                inplace_trimmed; // 1 if inplace_src_idx >= 0 via view parent and dst.size_max < view_src_size_max
+};
+
 #define GGML_GALLOCR_MAX_PLANS 4
 
 struct ggml_gallocr_plan {
-    struct node_alloc * node_allocs;
-    int               * node_buf_ids;
-    int                 n_nodes;
-    int                 cap_nodes;
+    struct node_alloc    * node_allocs;
+    struct plan_node_sig * node_sigs;
+    int                  * node_buf_ids;
+    int                    n_nodes;
+    int                    cap_nodes;
 
-    struct leaf_alloc * leaf_allocs;
-    int               * leaf_buf_ids;
-    int                 n_leafs;
-    int                 cap_leafs;
+    struct leaf_alloc      * leaf_allocs;
+    struct plan_tensor_sig * leaf_sigs;
+    int                    * leaf_buf_ids;
+    int                      n_leafs;
+    int                      cap_leafs;
 
     uint64_t            lru;
     bool                valid;
@@ -521,6 +544,9 @@ struct ggml_gallocr {
 
     struct ggml_hash_set hash_set;
     struct hash_node * hash_values; // [hash_set.size]
+
+    struct ggml_hash_set topo_hash_set;
+    int32_t * topo_ids; // [topo_hash_set.size]
 
     struct node_alloc * node_allocs; // [n_nodes]
     int n_nodes;
@@ -614,14 +640,18 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
 
     ggml_hash_set_free(&galloc->hash_set);
     free(galloc->hash_values);
+    ggml_hash_set_free(&galloc->topo_hash_set);
+    free(galloc->topo_ids);
     free(galloc->bufts);
     free(galloc->buffers);
     free(galloc->buf_tallocs);
     if (galloc->plan_cache_enabled) {
         for (int p = 0; p < GGML_GALLOCR_MAX_PLANS; ++p) {
             free(galloc->plans[p].node_allocs);
+            free(galloc->plans[p].node_sigs);
             free(galloc->plans[p].node_buf_ids);
             free(galloc->plans[p].leaf_allocs);
+            free(galloc->plans[p].leaf_sigs);
             free(galloc->plans[p].leaf_buf_ids);
         }
     } else {
@@ -714,6 +744,7 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
                             AT_PRINTF("reusing view parent %s (%s) for %s\n", parent->name, view_src->name, node->name);
                             hn->buffer_id = view_src_hn->buffer_id;
                             hn->addr = view_src_hn->addr;
+                            hn->inplace_src_idx1 = (uint8_t) (i + 1);
                             view_src_hn->allocated = false; // avoid freeing the parent
                             ggml_gallocr_free_extra_space(galloc, node, view_src);
                             return;
@@ -722,6 +753,7 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
                         AT_PRINTF("reusing parent %s for %s\n", parent->name, node->name);
                         hn->buffer_id = p_hn->buffer_id;
                         hn->addr = p_hn->addr;
+                        hn->inplace_src_idx1 = (uint8_t) (i + 1);
                         p_hn->allocated = false; // avoid freeing the parent
                         ggml_gallocr_free_extra_space(galloc, node, parent);
                         return;
@@ -872,6 +904,175 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
     }
 }
 
+static void ggml_gallocr_topo_reset(ggml_gallocr_t galloc, const struct ggml_cgraph * graph) {
+    size_t min_topo = 2 * ((size_t) graph->n_leafs + (size_t) graph->n_nodes * (1 + GGML_MAX_SRC)) + 64;
+    min_topo += min_topo / 2;
+    if (galloc->topo_hash_set.size < min_topo) {
+        ggml_hash_set_free(&galloc->topo_hash_set);
+        galloc->topo_hash_set = ggml_hash_set_new(min_topo);
+        GGML_ASSERT(galloc->topo_hash_set.keys != NULL);
+        free(galloc->topo_ids);
+        galloc->topo_ids = (int32_t *) malloc(sizeof(int32_t) * galloc->topo_hash_set.size);
+        GGML_ASSERT(galloc->topo_ids != NULL);
+    }
+    ggml_hash_set_reset(&galloc->topo_hash_set);
+}
+
+static int32_t ggml_gallocr_topo_id(ggml_gallocr_t galloc, struct ggml_tensor * t, int32_t * next_id) {
+    if (t == NULL) {
+        return -1;
+    }
+    if (t->view_src != NULL) {
+        (void) ggml_gallocr_topo_id(galloc, t->view_src, next_id);
+    }
+    const size_t pos = ggml_hash_find(&galloc->topo_hash_set, t);
+    GGML_ASSERT(pos != GGML_HASHSET_FULL);
+    if (ggml_bitset_get(galloc->topo_hash_set.used, pos)) {
+        return galloc->topo_ids[pos];
+    }
+    ggml_bitset_set(galloc->topo_hash_set.used, pos);
+    galloc->topo_hash_set.keys[pos] = t;
+    const int32_t id = (*next_id)++;
+    galloc->topo_ids[pos] = id;
+    return id;
+}
+
+static uint8_t ggml_gallocr_tensor_ext_mask(const struct ggml_tensor * t) {
+    return (uint8_t) ((t->data != NULL ? 1u : 0u) | (t->buffer != NULL ? 2u : 0u));
+}
+
+static size_t ggml_gallocr_view_span_bytes(const struct ggml_tensor * t) {
+    if (ggml_nelements(t) == 0) {
+        return 0;
+    }
+    const int64_t blck = ggml_blck_size(t->type);
+    const int64_t n0   = blck > 0 ? (t->ne[0] / blck) : t->ne[0];
+    size_t max_off = n0 > 1 ? (size_t) (n0 - 1) * t->nb[0] : 0;
+    for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+        if (t->ne[d] > 1) {
+            max_off += (size_t) (t->ne[d] - 1) * t->nb[d];
+        }
+    }
+    return max_off + ggml_type_size(t->type);
+}
+
+static struct plan_tensor_sig ggml_gallocr_build_tensor_sig(
+        ggml_gallocr_t galloc,
+        struct ggml_tensor * t,
+        int32_t * next_id,
+        bool include_hash_alloc) {
+    struct plan_tensor_sig sig;
+    memset(&sig, 0, sizeof(sig));
+    if (t == NULL) {
+        sig.canon_id    = -1;
+        sig.view_src_id = -1;
+        return sig;
+    }
+    sig.view_src_id = t->view_src != NULL ? ggml_gallocr_topo_id(galloc, t->view_src, next_id) : -1;
+    sig.canon_id    = ggml_gallocr_topo_id(galloc, t, next_id);
+    sig.op          = (int32_t) t->op;
+    sig.flags       = (uint32_t) t->flags;
+    sig.ext_mask    = ggml_gallocr_tensor_ext_mask(t);
+    sig.can_inplace = ggml_op_can_inplace(t->op) ? 1 : 0;
+    if (t->view_src != NULL) {
+        sig.view_offs_zero    = (t->view_offs == 0) ? 1 : 0;
+        sig.view_src_flags    = (uint32_t) t->view_src->flags;
+        sig.view_src_ext_mask = ggml_gallocr_tensor_ext_mask(t->view_src);
+        if (include_hash_alloc && sig.view_src_ext_mask == 0 && t->view_src->view_src == NULL) {
+            struct hash_node * vhn = ggml_gallocr_hash_get(galloc, t->view_src);
+            if (vhn->buffer_id >= 0 && vhn->buffer_id < galloc->n_buffers) {
+                sig.view_src_size_max = ggml_backend_buft_get_alloc_size(galloc->bufts[vhn->buffer_id], t->view_src);
+            }
+        }
+    }
+    return sig;
+}
+
+static bool ggml_gallocr_tensor_sig_struct_eq(const struct plan_tensor_sig * a, const struct plan_tensor_sig * b) {
+    return a->canon_id          == b->canon_id &&
+           a->view_src_id       == b->view_src_id &&
+           a->op                == b->op &&
+           a->flags             == b->flags &&
+           a->view_src_flags    == b->view_src_flags &&
+           a->ext_mask          == b->ext_mask &&
+           a->view_src_ext_mask == b->view_src_ext_mask &&
+           a->can_inplace       == b->can_inplace;
+}
+
+static bool ggml_gallocr_plan_struct_matches_graph(
+        ggml_gallocr_t galloc,
+        const struct ggml_gallocr_plan * plan,
+        const struct ggml_cgraph * graph,
+        const int * node_buffer_ids,
+        const int * leaf_buffer_ids) {
+    if (!plan->valid || plan->n_nodes != graph->n_nodes || plan->n_leafs != graph->n_leafs) {
+        return false;
+    }
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        if (get_node_buffer_id(node_buffer_ids, i) != plan->node_buf_ids[i]) {
+            return false;
+        }
+    }
+    for (int i = 0; i < graph->n_leafs; ++i) {
+        if (get_node_buffer_id(leaf_buffer_ids, i) != plan->leaf_buf_ids[i]) {
+            return false;
+        }
+    }
+    ggml_gallocr_topo_reset(galloc, graph);
+    int32_t next_id = 0;
+    for (int i = 0; i < graph->n_leafs; ++i) {
+        const struct plan_tensor_sig cur = ggml_gallocr_build_tensor_sig(galloc, graph->leafs[i], &next_id, false);
+        if (!ggml_gallocr_tensor_sig_struct_eq(&cur, &plan->leaf_sigs[i])) {
+            return false;
+        }
+    }
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        struct ggml_tensor * node = graph->nodes[i];
+        const struct plan_node_sig * nsig = &plan->node_sigs[i];
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            const struct plan_tensor_sig cur_s = ggml_gallocr_build_tensor_sig(galloc, node->src[j], &next_id, false);
+            if (!ggml_gallocr_tensor_sig_struct_eq(&cur_s, &nsig->src[j])) {
+                return false;
+            }
+        }
+        const struct plan_tensor_sig cur_d = ggml_gallocr_build_tensor_sig(galloc, node, &next_id, false);
+        if (!ggml_gallocr_tensor_sig_struct_eq(&cur_d, &nsig->dst)) {
+            return false;
+        }
+        if (nsig->inplace_src_idx >= 0) {
+            struct ggml_tensor * parent = node->src[nsig->inplace_src_idx];
+            if (parent == NULL || !ggml_are_same_layout(node, parent) ||
+                (parent->view_src != NULL && parent->view_offs != 0)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static void ggml_gallocr_plan_ensure_capacity(struct ggml_gallocr_plan * plan_slot, int n_nodes, int n_leafs) {
+    if (plan_slot->cap_nodes < n_nodes) {
+        free(plan_slot->node_allocs);
+        free(plan_slot->node_sigs);
+        free(plan_slot->node_buf_ids);
+        plan_slot->node_allocs  = calloc(n_nodes, sizeof(struct node_alloc));
+        plan_slot->node_sigs    = calloc(n_nodes, sizeof(struct plan_node_sig));
+        plan_slot->node_buf_ids = calloc(n_nodes, sizeof(int));
+        GGML_ASSERT(plan_slot->node_allocs != NULL && plan_slot->node_sigs != NULL && plan_slot->node_buf_ids != NULL);
+        plan_slot->cap_nodes = n_nodes;
+    }
+    if (plan_slot->cap_leafs < n_leafs) {
+        free(plan_slot->leaf_allocs);
+        free(plan_slot->leaf_sigs);
+        free(plan_slot->leaf_buf_ids);
+        plan_slot->leaf_allocs  = calloc(n_leafs, sizeof(struct leaf_alloc));
+        plan_slot->leaf_sigs    = calloc(n_leafs, sizeof(struct plan_tensor_sig));
+        plan_slot->leaf_buf_ids = calloc(n_leafs, sizeof(int));
+        GGML_ASSERT(plan_slot->leaf_allocs != NULL && plan_slot->leaf_sigs != NULL && plan_slot->leaf_buf_ids != NULL);
+        plan_slot->cap_leafs = n_leafs;
+    }
+}
+
 static bool ggml_gallocr_reserve_n_impl(
         ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids, bool no_alloc) {
     size_t min_hash_size = graph->n_nodes + graph->n_leafs;
@@ -902,9 +1103,7 @@ static bool ggml_gallocr_reserve_n_impl(
     int plan_idx = -1;
     if (galloc->plan_cache_enabled && !no_alloc) {
         for (int p = 0; p < GGML_GALLOCR_MAX_PLANS; ++p) {
-            if (galloc->plans[p].valid &&
-                galloc->plans[p].n_nodes == graph->n_nodes &&
-                galloc->plans[p].n_leafs == graph->n_leafs) {
+            if (ggml_gallocr_plan_struct_matches_graph(galloc, &galloc->plans[p], graph, node_buffer_ids, leaf_buffer_ids)) {
                 plan_idx = p;
                 break;
             }
@@ -926,22 +1125,7 @@ static bool ggml_gallocr_reserve_n_impl(
             }
         }
         plan_slot = &galloc->plans[plan_idx];
-        if (plan_slot->cap_nodes < graph->n_nodes) {
-            free(plan_slot->node_allocs);
-            free(plan_slot->node_buf_ids);
-            plan_slot->node_allocs  = calloc(graph->n_nodes, sizeof(struct node_alloc));
-            plan_slot->node_buf_ids = calloc(graph->n_nodes, sizeof(int));
-            GGML_ASSERT(plan_slot->node_allocs != NULL && plan_slot->node_buf_ids != NULL);
-            plan_slot->cap_nodes = graph->n_nodes;
-        }
-        if (plan_slot->cap_leafs < graph->n_leafs) {
-            free(plan_slot->leaf_allocs);
-            free(plan_slot->leaf_buf_ids);
-            plan_slot->leaf_allocs  = calloc(graph->n_leafs, sizeof(struct leaf_alloc));
-            plan_slot->leaf_buf_ids = calloc(graph->n_leafs, sizeof(int));
-            GGML_ASSERT(plan_slot->leaf_allocs != NULL && plan_slot->leaf_buf_ids != NULL);
-            plan_slot->cap_leafs = graph->n_leafs;
-        }
+        ggml_gallocr_plan_ensure_capacity(plan_slot, graph->n_nodes, graph->n_leafs);
         for (int i = 0; i < graph->n_nodes; ++i) {
             plan_slot->node_buf_ids[i] = get_node_buffer_id(node_buffer_ids, i);
         }
@@ -965,22 +1149,7 @@ static bool ggml_gallocr_reserve_n_impl(
         }
         galloc->active_plan = -1;
         plan_slot = &galloc->plans[0];
-        if (plan_slot->cap_nodes < graph->n_nodes) {
-            free(plan_slot->node_allocs);
-            free(plan_slot->node_buf_ids);
-            plan_slot->node_allocs  = calloc(graph->n_nodes, sizeof(struct node_alloc));
-            plan_slot->node_buf_ids = calloc(graph->n_nodes, sizeof(int));
-            GGML_ASSERT(plan_slot->node_allocs != NULL && plan_slot->node_buf_ids != NULL);
-            plan_slot->cap_nodes = graph->n_nodes;
-        }
-        if (plan_slot->cap_leafs < graph->n_leafs) {
-            free(plan_slot->leaf_allocs);
-            free(plan_slot->leaf_buf_ids);
-            plan_slot->leaf_allocs  = calloc(graph->n_leafs, sizeof(struct leaf_alloc));
-            plan_slot->leaf_buf_ids = calloc(graph->n_leafs, sizeof(int));
-            GGML_ASSERT(plan_slot->leaf_allocs != NULL && plan_slot->leaf_buf_ids != NULL);
-            plan_slot->cap_leafs = graph->n_leafs;
-        }
+        ggml_gallocr_plan_ensure_capacity(plan_slot, graph->n_nodes, graph->n_leafs);
         galloc->node_allocs = plan_slot->node_allocs;
         galloc->n_nodes     = graph->n_nodes;
         galloc->leaf_allocs = plan_slot->leaf_allocs;
@@ -1039,6 +1208,37 @@ static bool ggml_gallocr_reserve_n_impl(
             galloc->leaf_allocs[i].leaf.buffer_id = hn->buffer_id;
             galloc->leaf_allocs[i].leaf.addr = hn->addr;
             galloc->leaf_allocs[i].leaf.size_max = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], leaf);
+        }
+    }
+
+    if (galloc->plan_cache_enabled && !no_alloc && plan_slot != NULL) {
+        ggml_gallocr_topo_reset(galloc, graph);
+        int32_t next_id = 0;
+        for (int i = 0; i < graph->n_leafs; ++i) {
+            plan_slot->leaf_sigs[i] = ggml_gallocr_build_tensor_sig(galloc, graph->leafs[i], &next_id, true);
+        }
+        for (int i = 0; i < graph->n_nodes; ++i) {
+            struct ggml_tensor * node = graph->nodes[i];
+            struct plan_node_sig * nsig = &plan_slot->node_sigs[i];
+            struct node_alloc * nalloc  = &plan_slot->node_allocs[i];
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                nsig->src[j] = ggml_gallocr_build_tensor_sig(galloc, node->src[j], &next_id, true);
+            }
+            nsig->dst             = ggml_gallocr_build_tensor_sig(galloc, node, &next_id, true);
+            nsig->inplace_src_idx = -1;
+            nsig->inplace_trimmed = 0;
+
+            if (node->view_src == NULL && ggml_gallocr_tensor_ext_mask(node) == 0 && nalloc->dst.buffer_id >= 0) {
+                struct hash_node * nhn = ggml_gallocr_hash_get(galloc, node);
+                if (nhn->inplace_src_idx1 > 0) {
+                    const int j = (int) nhn->inplace_src_idx1 - 1;
+                    nsig->inplace_src_idx = (int8_t) j;
+                    struct ggml_tensor * parent = node->src[j];
+                    if (parent != NULL && parent->view_src != NULL && nalloc->dst.size_max < nsig->src[j].view_src_size_max) {
+                        nsig->inplace_trimmed = 1;
+                    }
+                }
+            }
         }
     }
 
@@ -1217,17 +1417,54 @@ bool ggml_gallocr_plan_cache_is_enabled(ggml_gallocr_t galloc) {
     return galloc != NULL && galloc->plan_cache_enabled;
 }
 
-static bool ggml_gallocr_plan_node_valid(ggml_gallocr_t galloc, struct ggml_tensor * node, struct tensor_alloc * talloc) {
-    if (node->view_src != NULL) {
-        return talloc->buffer_id < 0 && talloc->addr.offset == SIZE_MAX;
+static bool ggml_gallocr_plan_tensor_valid(
+        ggml_gallocr_t galloc,
+        struct ggml_tensor * t,
+        const struct tensor_alloc * talloc,
+        const struct plan_tensor_sig * sig,
+        int32_t * next_id) {
+    if (t == NULL) {
+        return sig->canon_id < 0;
     }
-    if (node->data != NULL) {
+    const struct plan_tensor_sig cur = ggml_gallocr_build_tensor_sig(galloc, t, next_id, false);
+    if (!ggml_gallocr_tensor_sig_struct_eq(&cur, sig)) {
+        return false;
+    }
+
+    if (t->view_src != NULL) {
+        if (talloc->buffer_id >= 0 || talloc->addr.offset != SIZE_MAX) {
+            return false;
+        }
+        const size_t span = ggml_gallocr_view_span_bytes(t);
+        if (span == 0) {
+            return true;
+        }
+        if (t->view_offs > SIZE_MAX - span) {
+            return false;
+        }
+        const size_t view_end = t->view_offs + span;
+        size_t cap = sig->view_src_size_max;
+        if (sig->view_src_ext_mask != 0) {
+            cap = t->view_src->buffer != NULL
+                ? ggml_backend_buffer_get_size(t->view_src->buffer)
+                : ggml_nbytes(t->view_src);
+        }
+        return view_end <= cap;
+    }
+
+    if ((sig->ext_mask & 1u) != 0) {
+        // Pre-allocated t->data != NULL: reserve recorded buffer_id = -1
+        return talloc->buffer_id < 0;
+    }
+    if ((sig->ext_mask & 2u) != 0) {
+        // Pre-assigned external buffer with t->data == NULL
         return true;
     }
+
     if (talloc->buffer_id < 0 || talloc->buffer_id >= galloc->n_buffers || galloc->buffers[talloc->buffer_id] == NULL) {
         return false;
     }
-    const size_t node_size = ggml_backend_buft_get_alloc_size(galloc->bufts[talloc->buffer_id], node);
+    const size_t node_size = ggml_backend_buft_get_alloc_size(galloc->bufts[talloc->buffer_id], t);
     return talloc->size_max >= node_size;
 }
 
@@ -1242,39 +1479,54 @@ static bool ggml_gallocr_plan_matches_n(
     }
 
     for (int i = 0; i < graph->n_nodes; ++i) {
-        const int req_id = get_node_buffer_id(node_buffer_ids, i);
-        const int pln_id = plan->node_buf_ids[i];
-        if (req_id != pln_id && galloc->bufts[req_id] != galloc->bufts[pln_id]) {
+        if (get_node_buffer_id(node_buffer_ids, i) != plan->node_buf_ids[i]) {
             return false;
         }
     }
     for (int i = 0; i < graph->n_leafs; ++i) {
-        const int req_id = get_node_buffer_id(leaf_buffer_ids, i);
-        const int pln_id = plan->leaf_buf_ids[i];
-        if (req_id != pln_id && galloc->bufts[req_id] != galloc->bufts[pln_id]) {
+        if (get_node_buffer_id(leaf_buffer_ids, i) != plan->leaf_buf_ids[i]) {
             return false;
         }
     }
 
+    ggml_gallocr_topo_reset(galloc, graph);
+    int32_t next_id = 0;
+
     for (int i = 0; i < graph->n_leafs; ++i) {
-        if (!ggml_gallocr_plan_node_valid(galloc, graph->leafs[i], &plan->leaf_allocs[i].leaf)) {
+        if (!ggml_gallocr_plan_tensor_valid(galloc, graph->leafs[i], &plan->leaf_allocs[i].leaf, &plan->leaf_sigs[i], &next_id)) {
             return false;
         }
     }
 
     for (int i = 0; i < graph->n_nodes; ++i) {
-        struct ggml_tensor * node = graph->nodes[i];
-        struct node_alloc * node_alloc = &plan->node_allocs[i];
-        if (!ggml_gallocr_plan_node_valid(galloc, node, &node_alloc->dst)) {
+        struct ggml_tensor * node          = graph->nodes[i];
+        const struct node_alloc * nalloc   = &plan->node_allocs[i];
+        const struct plan_node_sig * nsig  = &plan->node_sigs[i];
+
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            if (!ggml_gallocr_plan_tensor_valid(galloc, node->src[j], &nalloc->src[j], &nsig->src[j], &next_id)) {
+                return false;
+            }
+        }
+        if (!ggml_gallocr_plan_tensor_valid(galloc, node, &nalloc->dst, &nsig->dst, &next_id)) {
             return false;
         }
-        for (int j = 0; j < GGML_MAX_SRC; ++j) {
-            struct ggml_tensor * src = node->src[j];
-            if (src == NULL) {
-                continue;
-            }
-            if (!ggml_gallocr_plan_node_valid(galloc, src, &node_alloc->src[j])) {
+
+        if (nsig->inplace_src_idx >= 0) {
+            struct ggml_tensor * parent = node->src[nsig->inplace_src_idx];
+            if (parent == NULL || !ggml_are_same_layout(node, parent)) {
                 return false;
+            }
+            if (parent->view_src != NULL) {
+                if (parent->view_offs != 0) {
+                    return false;
+                }
+                ggml_backend_buffer_type_t buft = galloc->bufts[nalloc->dst.buffer_id];
+                const size_t node_sz = ggml_backend_buft_get_alloc_size(buft, node);
+                const size_t base_sz = ggml_backend_buft_get_alloc_size(buft, parent->view_src);
+                if (node_sz > base_sz || base_sz > nsig->src[nsig->inplace_src_idx].view_src_size_max) {
+                    return false;
+                }
             }
         }
     }
@@ -1360,12 +1612,27 @@ bool ggml_gallocr_activate_and_alloc_plan(
 }
 
 bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
-    if (galloc->plan_cache_enabled && galloc->n_buffers == 1) {
-        bool switched = false;
-        const int plan_idx = ggml_gallocr_find_plan_n(galloc, graph, NULL, NULL, &switched);
-        if (plan_idx >= 0) {
-            return ggml_gallocr_activate_and_alloc_plan(galloc, plan_idx, graph);
+    if (galloc->plan_cache_enabled) {
+        if (galloc->n_buffers == 1) {
+            bool switched = false;
+            const int plan_idx = ggml_gallocr_find_plan_n(galloc, graph, NULL, NULL, &switched);
+            if (plan_idx >= 0) {
+                return ggml_gallocr_activate_and_alloc_plan(galloc, plan_idx, graph);
+            }
+            if (!ggml_gallocr_reserve(galloc, graph)) {
+                return false;
+            }
+            return ggml_gallocr_activate_and_alloc_plan(galloc, galloc->active_plan, graph);
         }
+        // Multi-buffer gallocr: validate against active_plan's recorded buffer IDs and fail closed on any miss
+        // so callers (e.g. ggml_backend_sched) re-reserve rather than falling through to size-only needs_realloc.
+        if (galloc->active_plan >= 0 && galloc->active_plan < GGML_GALLOCR_MAX_PLANS) {
+            const struct ggml_gallocr_plan * cur = &galloc->plans[galloc->active_plan];
+            if (ggml_gallocr_plan_matches_n(galloc, cur, graph, cur->node_buf_ids, cur->leaf_buf_ids)) {
+                return ggml_gallocr_activate_and_alloc_plan(galloc, galloc->active_plan, graph);
+            }
+        }
+        return false;
     }
     if (ggml_gallocr_needs_realloc(galloc, graph)) {
         if (galloc->n_buffers == 1) {

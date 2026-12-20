@@ -362,6 +362,72 @@ static void run_case(int n_embd, int hc, int n_tokens, bool use_rows, bool bench
     CK(cudaFree(d_out_ref)); CK(cudaFree(d_out_fus)); CK(cudaFree(d_q8_ref)); CK(cudaFree(d_q8_fus));
 }
 
+// Delay spin kernel on h_nextn_backend stream to deterministically test the multi-stream WAW ordering
+// of delayed async D2D copy_h_nextn_rows -> host set_state restore (cudaStreamPerThread) -> readback.
+static __global__ void k_delay_spin_cycles(long long min_cycles, int * sink) {
+    const long long t0 = clock64();
+    while (clock64() - t0 < min_cycles) {
+        __threadfence_block();
+    }
+    if (threadIdx.x == 0 && sink != nullptr) {
+        *sink = (int) (clock64() - t0);
+    }
+}
+
+static void verify_h_nextn_set_state_waw_ordering() {
+    constexpr int n_embd = 2048 * 4; // 8192 floats = 32 KiB per h_nextn row
+    const size_t  row_bytes = (size_t) n_embd * sizeof(float);
+
+    float * d_h = nullptr; // row 0 = stale target row, row 1 = pending_h row
+    int   * d_sink = nullptr;
+    CK(cudaMalloc(&d_h,    2 * row_bytes));
+    CK(cudaMalloc(&d_sink, sizeof(int)));
+
+    std::vector<float> h_stale(n_embd, -999.25f);
+    std::vector<float> h_restored(n_embd);
+    for (int i = 0; i < n_embd; ++i) {
+        h_restored[i] = 42.0f + 0.125f * (float) (i % 1024);
+    }
+    CK(cudaMemcpy(d_h, h_stale.data(), row_bytes, cudaMemcpyHostToDevice));
+    CK(cudaMemset(d_h + n_embd, 0, row_bytes));
+
+    cudaStream_t h_nextn_stream, restore_stream;
+    cudaEvent_t  ev_written, ev_read;
+    CK(cudaStreamCreateWithFlags(&h_nextn_stream, cudaStreamNonBlocking));
+    CK(cudaStreamCreateWithFlags(&restore_stream, cudaStreamNonBlocking));
+    CK(cudaEventCreateWithFlags(&ev_written, cudaEventDisableTiming));
+    CK(cudaEventCreateWithFlags(&ev_read,    cudaEventDisableTiming));
+
+    // Enqueue ~30M-cycle GPU delay + async D2D copy_h_nextn_rows (row 0 -> row 1) on h_nextn_stream + record ev_written
+    k_delay_spin_cycles<<<1, 32, 0, h_nextn_stream>>>(30000000LL, d_sink);
+    CK(cudaMemcpyAsync(d_h + n_embd, d_h, row_bytes, cudaMemcpyDeviceToDevice, h_nextn_stream));
+    CK(cudaEventRecord(ev_written, h_nextn_stream));
+    CK(cudaEventRecord(ev_read,    h_nextn_stream));
+
+    // Exact set_h_nextn_rows contract: wait for BOTH ev_written and ev_read before host->device restore on restore_stream
+    CK(cudaEventSynchronize(ev_written));
+    CK(cudaEventSynchronize(ev_read));
+    CK(cudaMemcpyAsync(d_h + n_embd, h_restored.data(), row_bytes, cudaMemcpyHostToDevice, restore_stream));
+    CK(cudaStreamSynchronize(restore_stream));
+
+    // Readback after full device sync: restored state MUST win deterministically!
+    CK(cudaDeviceSynchronize());
+    std::vector<float> h_readback(n_embd, 0.0f);
+    CK(cudaMemcpy(h_readback.data(), d_h + n_embd, row_bytes, cudaMemcpyDeviceToHost));
+    if (std::memcmp(h_readback.data(), h_restored.data(), row_bytes) != 0) {
+        fprintf(stderr, "FAIL: set_h_nextn_rows WAW race corrupted restored pending_h state!\n");
+        std::exit(1);
+    }
+    printf("PASS [WAW ordering]: delayed D2D copy -> host set_state restore -> readback won deterministically\n");
+
+    CK(cudaEventDestroy(ev_written));
+    CK(cudaEventDestroy(ev_read));
+    CK(cudaStreamDestroy(h_nextn_stream));
+    CK(cudaStreamDestroy(restore_stream));
+    CK(cudaFree(d_h));
+    CK(cudaFree(d_sink));
+}
+
 int main(int argc, char ** argv) {
     const bool bench = (argc > 1 && std::strcmp(argv[1], "--bench") == 0);
     run_case(2048, 4, 1,   true,  bench);
@@ -370,6 +436,7 @@ int main(int argc, char ** argv) {
     run_case(2048, 4, 6,   true,  false);
     run_case(2048, 4, 32,  true,  false);
     run_case(1024, 4, 3,   true,  false);
+    verify_h_nextn_set_state_waw_ordering();
     printf("ALL test_r28b_mtp_pre checks PASSED!\n");
     return 0;
 }

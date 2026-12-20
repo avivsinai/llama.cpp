@@ -2181,7 +2181,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     bool dft_pos0_ready(llama_seq_id seq_id, llama_pos pos0) const override {
-        return skip_pos0_enabled && seq_id >= 0 && seq_id < (llama_seq_id) n_seq && drafted_pos0[seq_id] == pos0;
+        return skip_pos0_enabled &&
+               seq_id >= 0 && seq_id < (llama_seq_id) n_seq &&
+               drafted_pos0[seq_id] == pos0 &&
+               params.ctx_dft != nullptr &&
+               llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), seq_id) == pos0;
     }
 
     bool process(const common_batch & batch_in) override {
@@ -2651,6 +2655,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
+        drafted_pos0[seq_id] = -1;
+        drafted_id0[seq_id]  = LLAMA_TOKEN_NULL;
 
         const int32_t n_rows = verify_h_rows[seq_id];
         if (n_rows <= 0) {

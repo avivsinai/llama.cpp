@@ -1661,8 +1661,10 @@ bool llama_context::get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out) 
     if (h_nextn_dev == nullptr || row0 < 0 || n_rows < 0 || row0 + n_rows > h_nextn_dev->ne[1]) {
         return false;
     }
-    if (ev_h_nextn_written_recorded) {
+    if (ev_h_nextn_written && ev_h_nextn_written_recorded) {
         ggml_backend_event_synchronize(ev_h_nextn_written.get());
+    } else if (h_nextn_backend) {
+        ggml_backend_synchronize(h_nextn_backend);
     } else {
         synchronize();
     }
@@ -1674,9 +1676,25 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
     if (h_nextn_dev == nullptr || row0 < 0 || n_rows < 0 || row0 + n_rows > h_nextn_dev->ne[1]) {
         return false;
     }
-    // a reader may still read these rows
-    if (ev_h_nextn_read && ev_h_nextn_read_recorded) {
-        ggml_backend_event_synchronize(ev_h_nextn_read.get());
+    // Wait for BOTH the last writer (e.g. async D2D copy_h_nextn_rows or graph compute)
+    // AND any in-flight reader before host->device restore (which may run on cudaStreamPerThread).
+    if (ev_h_nextn_written) {
+        if (ev_h_nextn_written_recorded) {
+            ggml_backend_event_synchronize(ev_h_nextn_written.get());
+        }
+    } else if (h_nextn_backend) {
+        ggml_backend_synchronize(h_nextn_backend);
+    } else {
+        synchronize();
+    }
+    if (ev_h_nextn_read) {
+        if (ev_h_nextn_read_recorded) {
+            ggml_backend_event_synchronize(ev_h_nextn_read.get());
+        }
+    } else if (h_nextn_backend) {
+        ggml_backend_synchronize(h_nextn_backend);
+    } else {
+        synchronize();
     }
     ggml_backend_tensor_set(h_nextn_dev, data, row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
     return true;
@@ -1695,13 +1713,19 @@ bool llama_context::copy_h_nextn_rows(int64_t src_row0, int64_t dst_row0, int64_
         return false;
     }
 
-    if (ev_h_nextn_written && ev_h_nextn_written_recorded) {
-        ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_written.get());
-    } else if (!ev_h_nextn_written) {
+    if (ev_h_nextn_written) {
+        if (ev_h_nextn_written_recorded) {
+            ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_written.get());
+        }
+    } else {
         synchronize();
     }
-    if (ev_h_nextn_read && ev_h_nextn_read_recorded) {
-        ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+    if (ev_h_nextn_read) {
+        if (ev_h_nextn_read_recorded) {
+            ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+        }
+    } else {
+        synchronize();
     }
 
     alignas(16) uint8_t view_mem[2048];
@@ -1722,6 +1746,8 @@ bool llama_context::copy_h_nextn_rows(int64_t src_row0, int64_t dst_row0, int64_
     if (ev_h_nextn_written) {
         ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
         ev_h_nextn_written_recorded = true;
+    } else {
+        ggml_backend_synchronize(h_nextn_backend);
     }
 
     ggml_free(ctx_v);
@@ -2472,8 +2498,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
     const bool write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
-    if (write_h_nextn && ev_h_nextn_read && ev_h_nextn_read_recorded) {
-        ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+    if (write_h_nextn) {
+        if (ev_h_nextn_written && ev_h_nextn_written_recorded) {
+            ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_written.get());
+        }
+        if (ev_h_nextn_read && ev_h_nextn_read_recorded) {
+            ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+        }
     }
 
     do {

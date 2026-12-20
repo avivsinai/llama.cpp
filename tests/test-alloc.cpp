@@ -1,10 +1,14 @@
 #include "ggml-alloc.h"
 #include "../ggml/src/ggml-backend-impl.h"
+#include "ggml-cpu.h"
 #include "ggml-cpp.h"
 #include "../ggml/src/ggml-impl.h"
 #include "ggml.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <vector>
 
@@ -1191,6 +1195,233 @@ static void test_view_init_after_max_size_split() {
     GGML_ASSERT(view1->view_src == parent);
 }
 
+static void set_plan_cache_env(const char * val) {
+#ifdef _WIN32
+    _putenv_s("GGML_GALLOCR_PLAN_CACHE", val ? val : "");
+#else
+    if (val) {
+        setenv("GGML_GALLOCR_PLAN_CACHE", val, 1);
+    } else {
+        unsetenv("GGML_GALLOCR_PLAN_CACHE");
+    }
+#endif
+}
+
+// Regression for plan-cache aliasing & structural keying under GGML_GALLOCR_PLAN_CACHE=1:
+//   1. Counterexample A -> other -> B -> A -> B:
+//      Graph A: t = scale(x, 2.0f) [non-output], y = scale(t, 3.0f) [output] -> y reuses t in-place.
+//      Graph Other: 3-node graph to evict active_plan and force plan lookup.
+//      Graph B: identical sizes/ops/nodes, EXCEPT t is marked GGML_TENSOR_FLAG_OUTPUT -> MUST NOT hit A's
+//      aliased plan; both t (= 2*x) and y (= 6*x) must remain distinct and uncorrupted!
+//   2. DAG lifetime rewiring with identical (n_nodes, n_leafs, ops, sizes) -> must miss and not clobber live x.
+//   3. View offset 0 -> non-zero with in-place view reuse -> must miss when view_offs becomes > 0.
+static void test_plan_cache_aliasing_and_topology() {
+    set_plan_cache_env("1");
+
+    ggml_backend_ptr cpu_backend(ggml_backend_cpu_init());
+    GGML_ASSERT(cpu_backend != nullptr);
+    ggml_backend_cpu_set_n_threads(cpu_backend.get(), 1);
+    ggml_backend_buffer_type_t cpu_buft = ggml_backend_get_default_buffer_type(cpu_backend.get());
+
+    constexpr int N = 16;
+    std::vector<float> h_in(N);
+    for (int i = 0; i < N; ++i) {
+        h_in[i] = (float) (i + 1) * 1.25f;
+    }
+
+    // Part A: Direct ggml_gallocr + real CPU execution across A -> other -> B -> A -> B
+    {
+        ggml_gallocr_ptr galloc(ggml_gallocr_new(cpu_buft));
+        GGML_ASSERT(ggml_gallocr_plan_cache_is_enabled(galloc.get()));
+
+        auto run_scale_chain = [&](bool mark_t_output) {
+            auto [ctx, gf, ctx_ptr] = make_context();
+            ggml_tensor * x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N);
+            ggml_set_input(x);
+            ggml_tensor * t = ggml_scale(ctx, x, 2.0f);
+            if (mark_t_output) {
+                ggml_set_output(t);
+            }
+            ggml_tensor * y = ggml_scale(ctx, t, 3.0f);
+            ggml_set_output(y);
+            ggml_build_forward_expand(gf, y);
+
+            GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), gf));
+            if (!mark_t_output) {
+                GGML_ASSERT(t->data == y->data);
+            } else {
+                GGML_ASSERT(t->data != y->data);
+            }
+
+            ggml_backend_tensor_set(x, h_in.data(), 0, N * sizeof(float));
+            GGML_ASSERT(ggml_backend_graph_compute(cpu_backend.get(), gf) == GGML_STATUS_SUCCESS);
+
+            std::vector<float> ht(N, 0.0f), hy(N, 0.0f);
+            ggml_backend_tensor_get(t, ht.data(), 0, N * sizeof(float));
+            ggml_backend_tensor_get(y, hy.data(), 0, N * sizeof(float));
+            for (int i = 0; i < N; ++i) {
+                GGML_ASSERT(std::fabs(hy[i] - 6.0f * h_in[i]) < 1e-5f);
+                if (mark_t_output) {
+                    GGML_ASSERT(std::fabs(ht[i] - 2.0f * h_in[i]) < 1e-5f);
+                }
+            }
+        };
+
+        auto run_other = [&]() {
+            auto [ctx, gf, ctx_ptr] = make_context();
+            ggml_tensor * x  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N);
+            ggml_set_input(x);
+            ggml_tensor * s1 = ggml_scale(ctx, x, 4.0f);
+            ggml_tensor * s2 = ggml_add(ctx, s1, x);
+            ggml_tensor * z  = ggml_scale(ctx, s2, 0.5f);
+            ggml_set_output(z);
+            ggml_build_forward_expand(gf, z);
+
+            GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), gf));
+            ggml_backend_tensor_set(x, h_in.data(), 0, N * sizeof(float));
+            GGML_ASSERT(ggml_backend_graph_compute(cpu_backend.get(), gf) == GGML_STATUS_SUCCESS);
+        };
+
+        run_scale_chain(/*mark_t_output=*/false); // Graph A
+        run_scale_chain(/*mark_t_output=*/true);  // Direct A -> B (no intervening other!)
+        run_scale_chain(/*mark_t_output=*/false); // Graph A
+        run_other();                              // Graph Other
+        run_scale_chain(/*mark_t_output=*/true);  // A -> other -> B
+        run_scale_chain(/*mark_t_output=*/false); // Graph A again
+        run_scale_chain(/*mark_t_output=*/true);  // Graph B again
+    }
+
+    // Part B: End-to-end ggml_backend_sched execution across A -> other -> B -> A -> B
+    {
+        ggml_backend_t backends[1] = { cpu_backend.get() };
+        ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, NULL, 1, 32, false, false));
+
+        auto run_sched_ab = [&](bool mark_t_output) {
+            auto [ctx, gf, ctx_ptr] = make_context();
+            ggml_tensor * x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N);
+            ggml_set_input(x);
+            ggml_tensor * t = ggml_scale(ctx, x, 2.0f);
+            if (mark_t_output) {
+                ggml_set_output(t);
+            }
+            ggml_tensor * y = ggml_scale(ctx, t, 3.0f);
+            ggml_set_output(y);
+            ggml_build_forward_expand(gf, y);
+
+            ggml_backend_sched_reset(sched.get());
+            GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), gf));
+            ggml_backend_tensor_set(x, h_in.data(), 0, N * sizeof(float));
+            GGML_ASSERT(ggml_backend_sched_graph_compute(sched.get(), gf) == GGML_STATUS_SUCCESS);
+
+            std::vector<float> ht(N, 0.0f), hy(N, 0.0f);
+            ggml_backend_tensor_get(t, ht.data(), 0, N * sizeof(float));
+            ggml_backend_tensor_get(y, hy.data(), 0, N * sizeof(float));
+            for (int i = 0; i < N; ++i) {
+                GGML_ASSERT(std::fabs(hy[i] - 6.0f * h_in[i]) < 1e-5f);
+                if (mark_t_output) {
+                    GGML_ASSERT(std::fabs(ht[i] - 2.0f * h_in[i]) < 1e-5f);
+                }
+            }
+        };
+
+        auto run_sched_other = [&]() {
+            auto [ctx, gf, ctx_ptr] = make_context();
+            ggml_tensor * x  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N);
+            ggml_set_input(x);
+            ggml_tensor * s1 = ggml_scale(ctx, x, 4.0f);
+            ggml_tensor * s2 = ggml_add(ctx, s1, x);
+            ggml_tensor * z  = ggml_scale(ctx, s2, 0.5f);
+            ggml_set_output(z);
+            ggml_build_forward_expand(gf, z);
+
+            ggml_backend_sched_reset(sched.get());
+            GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), gf));
+            ggml_backend_tensor_set(x, h_in.data(), 0, N * sizeof(float));
+            GGML_ASSERT(ggml_backend_sched_graph_compute(sched.get(), gf) == GGML_STATUS_SUCCESS);
+        };
+
+        run_sched_ab(false); // Graph A
+        run_sched_ab(true);  // Direct A -> B on sched (no intervening other!)
+        run_sched_ab(false);
+        run_sched_other();
+        run_sched_ab(true);  // A -> other -> B on sched
+        run_sched_ab(false);
+        run_sched_ab(true);
+    }
+
+    // Part C: View offset 0 (in-place view parent reuse) -> non-zero view_offs (must NOT reuse view_src at offset 0!)
+    {
+        ggml_gallocr_ptr galloc(ggml_gallocr_new(cpu_buft));
+
+        auto run_view_case = [&](size_t elem_off, bool expect_alias) {
+            auto [ctx, gf, ctx_ptr] = make_context();
+            ggml_tensor * x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N);
+            ggml_set_input(x);
+            ggml_tensor * p = ggml_cont(ctx, x); // fresh gallocr-owned buffer of N floats
+            ggml_tensor * v = ggml_view_1d(ctx, p, N / 2, elem_off * sizeof(float));
+            ggml_tensor * y = ggml_scale(ctx, v, 5.0f);
+            ggml_set_output(y);
+            ggml_build_forward_expand(gf, y);
+
+            GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), gf));
+            if (expect_alias) {
+                GGML_ASSERT(y->data == p->data);
+            } else if (elem_off > 0) {
+                GGML_ASSERT(y->data != p->data);
+            }
+            ggml_backend_tensor_set(x, h_in.data(), 0, N * sizeof(float));
+            GGML_ASSERT(ggml_backend_graph_compute(cpu_backend.get(), gf) == GGML_STATUS_SUCCESS);
+
+            std::vector<float> hy(N / 2, 0.0f);
+            ggml_backend_tensor_get(y, hy.data(), 0, (N / 2) * sizeof(float));
+            for (int i = 0; i < N / 2; ++i) {
+                GGML_ASSERT(std::fabs(hy[i] - 5.0f * h_in[elem_off + i]) < 1e-5f);
+            }
+        };
+
+        run_view_case(0, true);
+        run_view_case(4, false);
+        run_view_case(0, false);
+        run_view_case(4, false);
+    }
+
+    // Part D: DAG edge lifetime rewiring with identical (n_nodes, n_leafs, ops, sizes)
+    {
+        ggml_gallocr_ptr galloc(ggml_gallocr_new(cpu_buft));
+
+        auto run_dag = [&](bool late_use_of_a) {
+            auto [ctx, gf, ctx_ptr] = make_context();
+            ggml_tensor * x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N);
+            ggml_set_input(x);
+            ggml_tensor * a = ggml_cont(ctx, x);             // node 0: copy of x
+            ggml_tensor * b = ggml_cont(ctx, a);             // node 1: copy of a (in graph 1, a dies here!)
+            ggml_tensor * c = ggml_cont(ctx, b);             // node 2: in graph 1, c can take a's freed memory!
+            ggml_tensor * d = ggml_add(ctx, c, late_use_of_a ? a : b); // node 3: if late_use_of_a, a must still be alive!
+            ggml_set_output(d);
+            ggml_build_forward_expand(gf, d);
+
+            GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), gf));
+            if (late_use_of_a) {
+                GGML_ASSERT(a->data != c->data);
+            }
+            ggml_backend_tensor_set(x, h_in.data(), 0, N * sizeof(float));
+            // Overwrite c differently in memory if a and c ever aliased by scaling b -> c via cont + add check
+            GGML_ASSERT(ggml_backend_graph_compute(cpu_backend.get(), gf) == GGML_STATUS_SUCCESS);
+
+            std::vector<float> hd(N, 0.0f);
+            ggml_backend_tensor_get(d, hd.data(), 0, N * sizeof(float));
+            for (int i = 0; i < N; ++i) {
+                GGML_ASSERT(std::fabs(hd[i] - 2.0f * h_in[i]) < 1e-5f);
+            }
+        };
+
+        run_dag(false);
+        run_dag(true);
+    }
+
+    set_plan_cache_env(nullptr);
+}
+
 static void run(const char * name, void (*f)()) {
     printf("%s ", name);
     fflush(stdout);
@@ -1233,5 +1464,6 @@ int main() {
     run("test_buft_get_alloc_size_n_custom_override_ctx_size", test_buft_get_alloc_size_n_custom_override_ctx_size);
     run("test_buft_get_alloc_size_n_does_not_allocate", test_buft_get_alloc_size_n_does_not_allocate);
     run("test_view_init_after_max_size_split", test_view_init_after_max_size_split);
+    run("test_plan_cache_aliasing_and_topology", test_plan_cache_aliasing_and_topology);
     return 0;
 }
