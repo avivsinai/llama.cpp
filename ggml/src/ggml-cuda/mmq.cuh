@@ -445,11 +445,35 @@ static __host__ int ggml_cuda_mmq_get_nbytes_shared_x(const ggml_cuda_mmq_config
 
 // ------------------------------------------------------------
 
-// Weight types with a fused gate/up/GLU path (see ggml_cuda_mmq_get_util_funcs).
+// Weight types with an MMA fused gate/up/GLU path (see ggml_cuda_mmq_get_util_funcs).
 static constexpr __host__ __device__ bool ggml_cuda_mmq_fusion_supported(const ggml_type type) {
     return type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
         type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL ||
         type == GGML_TYPE_NVFP4;
+}
+
+// Non-MMA DP4A/XMAD weight types with an implemented fused gate/up/GLU write-back (strictly excludes NVFP4).
+static constexpr __host__ __device__ bool ggml_cuda_mmq_dp4a_fusion_supported(const ggml_type type) {
+    return type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+        type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL;
+}
+
+// Exact architecture + quant-type eligibility for MMQ fused gate/up/GLU.
+static inline __host__ bool ggml_cuda_mmq_fusion_type_arch_supported(
+        const ggml_type type, const int cc, const bool sm52_fuse_glu, const bool fuse_all_mma) {
+    if (turing_mma_available(cc)) {
+        if (!ggml_cuda_mmq_fusion_supported(type)) {
+            return false;
+        }
+        if (!fuse_all_mma && (type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_IQ4_NL)) {
+            return false;
+        }
+        return true;
+    }
+    if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 500) {
+        return sm52_fuse_glu && ggml_cuda_mmq_dp4a_fusion_supported(type);
+    }
+    return false;
 }
 
 // Fused gate/up/GLU: the weight tile alternates chunks of this many up and gate rows,
@@ -1116,11 +1140,13 @@ static __global__ void mul_mat_q(
         const uint3 sample_ratio, const uint3 nsamples_y, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
         const uint3 ntj, const uint3 ntizw, const bool planar_x = false) {
 
-#if defined(TURING_MMA_AVAILABLE) || (!defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 500)
-    constexpr bool fusion_available = true;
+#if defined(TURING_MMA_AVAILABLE)
+    constexpr bool fusion_available = ggml_cuda_mmq_fusion_supported(type);
+#elif !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 500
+    constexpr bool fusion_available = ggml_cuda_mmq_dp4a_fusion_supported(type);
 #else
     constexpr bool fusion_available = false;
-#endif // TURING_MMA_AVAILABLE || sm_50+
+#endif // TURING_MMA_AVAILABLE / sm_50+ DP4A
 #ifdef BLACKWELL_MMA_AVAILABLE
     constexpr bool native_fp4_available = true;
 #else
@@ -1786,6 +1812,8 @@ template <ggml_type type, bool fallback, ggml_prec prec_src1>
 static void mul_mat_q_switch_fusion(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     if constexpr (!fallback && ggml_cuda_mmq_fusion_supported(type)) {
         if (args.fusion.gate) {
+            const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+            GGML_ASSERT(turing_mma_available(cc) || ggml_cuda_mmq_dp4a_fusion_supported(type));
             mul_mat_q_switch_J<type, fallback, prec_src1, true>(ctx, args, stream);
             return;
         }

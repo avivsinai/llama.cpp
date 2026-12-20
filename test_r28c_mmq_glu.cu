@@ -542,14 +542,216 @@ static void bench_moe_448(const char * label) {
     CK(cudaFree(d_dst));
 }
 
+// Negative NVFP4 (& unsupported types) non-MMA fused GLU routing verification under GGML_CUDA_SM52_MMQ=5 + GGML_CUDA_SM52_MMQ_FUSE_GLU=1
+static void verify_nvfp4_non_mma_fusion_rejected() {
+    setenv("GGML_CUDA_SM52_MMQ",          "5", 1);
+    setenv("GGML_CUDA_SM52_MMQ_FUSE_GLU", "1", 1);
+    const bool env_fuse = std::atoi(std::getenv("GGML_CUDA_SM52_MMQ_FUSE_GLU")) != 0;
+    const int  env_mmq  = std::atoi(std::getenv("GGML_CUDA_SM52_MMQ"));
+    if (!env_fuse || env_mmq != 5) {
+        fprintf(stderr, "FAIL: env setup for GGML_CUDA_SM52_MMQ=5 + GGML_CUDA_SM52_MMQ_FUSE_GLU=1 failed\n");
+        std::exit(1);
+    }
+
+    const int non_mma_ccs[] = { 500, 520, 530, 600, 610, 620, 700 };
+    const ggml_type supported_dp4a_types[] = {
+        GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K,
+        GGML_TYPE_Q4_K,   GGML_TYPE_Q5_K,   GGML_TYPE_Q6_K, GGML_TYPE_Q8_0,
+    };
+    const ggml_type rejected_dp4a_types[] = {
+        GGML_TYPE_NVFP4,  GGML_TYPE_MXFP4,  GGML_TYPE_Q4_0,   GGML_TYPE_Q4_1,
+        GGML_TYPE_Q5_0,   GGML_TYPE_Q5_1,   GGML_TYPE_IQ1_S,  GGML_TYPE_IQ2_XXS,
+        GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,  GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S,
+    };
+
+    // Full-tile geometry (nrows_x = 512 -> !ggml_cuda_mmq_needs_fallback(512))
+    if (ggml_cuda_mmq_needs_fallback(512)) {
+        fprintf(stderr, "FAIL: unexpected fallback for nrows_x=512\n");
+        std::exit(1);
+    }
+    if (ggml_cuda_mmq_dp4a_fusion_supported(GGML_TYPE_NVFP4)) {
+        fprintf(stderr, "FAIL: ggml_cuda_mmq_dp4a_fusion_supported accepted NVFP4!\n");
+        std::exit(1);
+    }
+
+    for (int cc : non_mma_ccs) {
+        for (ggml_type rt : rejected_dp4a_types) {
+            if (ggml_cuda_mmq_fusion_type_arch_supported(rt, cc, /*sm52_fuse_glu=*/true, /*fuse_all_mma=*/true)) {
+                fprintf(stderr, "FAIL: non-MMA cc=%d accepted unsupported fused GLU type=%d!\n", cc, (int) rt);
+                std::exit(1);
+            }
+        }
+        for (ggml_type st : supported_dp4a_types) {
+            if (!ggml_cuda_mmq_fusion_type_arch_supported(st, cc, /*sm52_fuse_glu=*/true, /*fuse_all_mma=*/false)) {
+                fprintf(stderr, "FAIL: non-MMA cc=%d rejected implemented DP4A fused GLU type=%d!\n", cc, (int) st);
+                std::exit(1);
+            }
+            if (ggml_cuda_mmq_fusion_type_arch_supported(st, cc, /*sm52_fuse_glu=*/false, /*fuse_all_mma=*/true)) {
+                fprintf(stderr, "FAIL: non-MMA cc=%d accepted fused GLU when GGML_CUDA_SM52_MMQ_FUSE_GLU=0!\n", cc);
+                std::exit(1);
+            }
+        }
+    }
+
+    // Turing+ MMA (cc=750, 860, 1000): accepts NVFP4 iff turing_mma_available(cc) was compiled into this binary;
+    // when compiled as -arch=sm_52 only, turing_mma_available(cc) is false (falls back to DP4A) and MUST reject NVFP4!
+    for (int cc : { 750, 860, 1000 }) {
+        const bool expect_nvfp4 = turing_mma_available(cc);
+        if (ggml_cuda_mmq_fusion_type_arch_supported(GGML_TYPE_NVFP4, cc, /*sm52_fuse_glu=*/true, false) != expect_nvfp4) {
+            fprintf(stderr, "FAIL: cc=%d NVFP4 fusion mismatch (expected %d)!\n", cc, (int) expect_nvfp4);
+            std::exit(1);
+        }
+    }
+    printf("PASS [NVFP4 negative routing]: NVFP4 & all unimplemented DP4A types strictly rejected on sm_50..sm_70\n");
+}
+
+// Ragged 17-expert MoE GLU test with empty experts, 1-token tails, multi-tile experts, non-contiguous ids_dst holes,
+// and pre/post canary guard bands for compute-sanitizer bounds verification.
+template <ggml_type type, int J>
+static void run_ragged_moe_glu_test(const char * name, int K, int nrows) {
+    static const int expert_counts[17] = { 0, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 0, 3, 63, 64, 5 };
+    constexpr int n_experts = 17;
+    constexpr int qk = ggml_cuda_type_traits<type>::qk;
+    const int blocks_per_row = K / qk;
+
+    int ncols_y = 0;
+    for (int e = 0; e < n_experts; ++e) ncols_y += expert_counts[e]; // 306 active routes
+    const int ncols_dst = ncols_y + 19; // extra unrouted destination columns (must stay 0.0f untouched!)
+
+    std::vector<char> h_up, h_gate;
+    fill_quantized_weights<type>(h_up,   nrows, K, n_experts, false);
+    fill_quantized_weights<type>(h_gate, nrows, K, n_experts, false);
+
+    std::vector<uint8_t> h_y;
+    build_q8_1_mmq_y(h_y, type, ncols_y, K);
+
+    // Scatter active routes across [0, ncols_dst) leaving deterministic holes to verify untouched columns
+    std::vector<int32_t> perm(ncols_dst);
+    for (int c = 0; c < ncols_dst; ++c) perm[c] = (c * 13 + 5) % ncols_dst;
+    std::vector<int32_t> h_ids_dst(ncols_y);
+    for (int c = 0; c < ncols_y; ++c) h_ids_dst[c] = perm[c];
+
+    std::vector<ggml_cuda_mm_id_tile_spec> h_tiles;
+    int cur = 0;
+    for (int e = 0; e < n_experts; ++e) {
+        const int cnt = expert_counts[e];
+        if (cnt == 0) {
+            h_tiles.push_back({ e, cur, cur, 0 });
+            continue;
+        }
+        for (int c0 = cur; c0 < cur + cnt; c0 += J) {
+            h_tiles.push_back({ e, c0, std::min(c0 + J, cur + cnt), 0 });
+        }
+        cur += cnt;
+    }
+    const int ntj = (int) h_tiles.size();
+
+    char * d_up = nullptr, * d_gate = nullptr;
+    int * d_y = nullptr;
+    int32_t * d_ids_dst = nullptr;
+    ggml_cuda_mm_id_tile_spec * d_tiles = nullptr;
+    constexpr size_t guard = 256;
+    const size_t n_elem_dst = (size_t) nrows * ncols_dst;
+    float * d_up_raw = nullptr, * d_gate_raw = nullptr, * d_ref_raw = nullptr, * d_fused_raw = nullptr;
+
+    CK(cudaMalloc(&d_up,        h_up.size()));
+    CK(cudaMalloc(&d_gate,      h_gate.size()));
+    CK(cudaMalloc(&d_y,         h_y.size()));
+    CK(cudaMalloc(&d_ids_dst,   h_ids_dst.size() * sizeof(int32_t)));
+    CK(cudaMalloc(&d_tiles,     h_tiles.size() * sizeof(ggml_cuda_mm_id_tile_spec)));
+    CK(cudaMalloc(&d_up_raw,    (n_elem_dst + 2 * guard) * sizeof(float)));
+    CK(cudaMalloc(&d_gate_raw,  (n_elem_dst + 2 * guard) * sizeof(float)));
+    CK(cudaMalloc(&d_ref_raw,   (n_elem_dst + 2 * guard) * sizeof(float)));
+    CK(cudaMalloc(&d_fused_raw, (n_elem_dst + 2 * guard) * sizeof(float)));
+
+    CK(cudaMemcpy(d_up,      h_up.data(),      h_up.size(),                                      cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_gate,    h_gate.data(),    h_gate.size(),                                    cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_y,       h_y.data(),       h_y.size(),                                       cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_ids_dst, h_ids_dst.data(), h_ids_dst.size() * sizeof(int32_t),               cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_tiles,   h_tiles.data(),   h_tiles.size() * sizeof(ggml_cuda_mm_id_tile_spec), cudaMemcpyHostToDevice));
+
+    std::vector<float> h_init(n_elem_dst + 2 * guard, -7777.0f);
+    for (size_t i = 0; i < n_elem_dst; ++i) h_init[guard + i] = 0.0f;
+    CK(cudaMemcpy(d_up_raw,    h_init.data(), h_init.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_gate_raw,  h_init.data(), h_init.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_ref_raw,   h_init.data(), h_init.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_fused_raw, h_init.data(), h_init.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    float * d_out_up    = d_up_raw    + guard;
+    float * d_out_gate  = d_gate_raw  + guard;
+    float * d_out_ref   = d_ref_raw   + guard;
+    float * d_out_fused = d_fused_raw + guard;
+
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const ggml_cuda_mmq_config cfg = ggml_cuda_mmq_get_config(type, J, false, cc, GGML_PREC_Q8);
+    const int nbytes_shared = (int) mmq_get_nbytes_shared(cfg, cc);
+    const dim3 block_dims(32, cfg.nthreads / 32, 1);
+    const uint3 blocks_fd = init_fastdiv_values(blocks_per_row);
+    const uint3 ntj_fd    = init_fastdiv_values(ntj);
+    const uint3 one_fd    = init_fastdiv_values(1);
+    const int stride_ch_x = nrows * blocks_per_row;
+    const int stride_ch_y = ncols_y * (K / QK8_1_MMQ) * (int) (sizeof(block_q8_1_mmq) / sizeof(int));
+
+    const dim3 grid_unfused(ntj, (nrows + cfg.I - 1) / cfg.I, 1);
+    mul_mat_q<type, J, false, GGML_PREC_Q8, false, true><<<grid_unfused, block_dims, nbytes_shared>>>(
+        d_up, nullptr, d_y, d_ids_dst, d_tiles, d_out_up, nullptr, nullptr,
+        GGML_GLU_OP_SWIGLU, 0.0f, nullptr, nullptr,
+        blocks_fd, nrows, ncols_dst, blocks_per_row, ncols_y, nrows,
+        one_fd, one_fd, stride_ch_x, stride_ch_y, (int) n_elem_dst,
+        one_fd, one_fd, n_experts * stride_ch_x, stride_ch_y, (int) n_elem_dst,
+        ntj_fd, make_uint3(0, 0, 0), false);
+    mul_mat_q<type, J, false, GGML_PREC_Q8, false, true><<<grid_unfused, block_dims, nbytes_shared>>>(
+        d_gate, nullptr, d_y, d_ids_dst, d_tiles, d_out_gate, nullptr, nullptr,
+        GGML_GLU_OP_SWIGLU, 0.0f, nullptr, nullptr,
+        blocks_fd, nrows, ncols_dst, blocks_per_row, ncols_y, nrows,
+        one_fd, one_fd, stride_ch_x, stride_ch_y, (int) n_elem_dst,
+        one_fd, one_fd, n_experts * stride_ch_x, stride_ch_y, (int) n_elem_dst,
+        ntj_fd, make_uint3(0, 0, 0), false);
+    k_ref_glu_f32<<<(int) ((n_elem_dst + 255) / 256), 256>>>(d_out_gate, d_out_up, d_out_ref, (int) n_elem_dst, GGML_GLU_OP_SWIGLU, 0.0f);
+
+    const int I_dst = cfg.I / 2;
+    const dim3 grid_fused(ntj, (nrows + I_dst - 1) / I_dst, 1);
+    mul_mat_q<type, J, false, GGML_PREC_Q8, true, true><<<grid_fused, block_dims, nbytes_shared>>>(
+        d_up, d_gate, d_y, d_ids_dst, d_tiles, d_out_fused, nullptr, nullptr,
+        GGML_GLU_OP_SWIGLU, 0.0f, nullptr, nullptr,
+        blocks_fd, nrows, ncols_dst, blocks_per_row, ncols_y, nrows,
+        one_fd, one_fd, stride_ch_x, stride_ch_y, (int) n_elem_dst,
+        one_fd, one_fd, n_experts * stride_ch_x, stride_ch_y, (int) n_elem_dst,
+        ntj_fd, make_uint3(0, 0, 0), false);
+    CK(cudaGetLastError());
+    CK(cudaDeviceSynchronize());
+
+    std::vector<float> h_ref_full(n_elem_dst + 2 * guard), h_fus_full(n_elem_dst + 2 * guard);
+    CK(cudaMemcpy(h_ref_full.data(), d_ref_raw,   h_ref_full.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(h_fus_full.data(), d_fused_raw, h_fus_full.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+    for (size_t i = 0; i < guard; ++i) {
+        if (h_fus_full[i] != -7777.0f || h_fus_full[guard + n_elem_dst + i] != -7777.0f) {
+            fprintf(stderr, "FAIL [ragged %s J=%d]: canary guard corrupted at %zu!\n", name, J, i);
+            std::exit(1);
+        }
+    }
+    if (std::memcmp(h_ref_full.data() + guard, h_fus_full.data() + guard, n_elem_dst * sizeof(float)) != 0) {
+        fprintf(stderr, "FAIL [ragged %s J=%d nrows=%d]: output mismatch vs unfused!\n", name, J, nrows);
+        std::exit(1);
+    }
+    printf("PASS [ragged %-7s J=%2d E=17 routes=306 nrows=%d] 0-ULP bit-exact + guard canaries intact\n", name, J, nrows);
+
+    CK(cudaFree(d_up)); CK(cudaFree(d_gate)); CK(cudaFree(d_y)); CK(cudaFree(d_ids_dst)); CK(cudaFree(d_tiles));
+    CK(cudaFree(d_up_raw)); CK(cudaFree(d_gate_raw)); CK(cudaFree(d_ref_raw)); CK(cudaFree(d_fused_raw));
+}
+
 int main(int argc, char ** argv) {
-    bool run_bench = false;
+    bool run_bench    = false;
+    bool routing_only = false;
     const char * dump_path = nullptr;
     const char * cmp_path  = nullptr;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) {
             run_bench = true;
+        } else if (std::strcmp(argv[i], "--routing-only") == 0) {
+            routing_only = true;
         } else if (std::strcmp(argv[i], "--dump") == 0 && i + 1 < argc) {
             dump_path = argv[++i];
         } else if (std::strcmp(argv[i], "--cmp") == 0 && i + 1 < argc) {
@@ -558,6 +760,12 @@ int main(int argc, char ** argv) {
     }
 
     std::vector<float> acc;
+
+    // 0. Negative NVFP4 (& unimplemented DP4A types) non-MMA fused GLU routing check
+    verify_nvfp4_non_mma_fusion_rejected();
+    if (routing_only) {
+        return 0;
+    }
 
     // 1. IQ4_NL (91 MoE tensors in GSQ-RCO-Q4_K_S) across J=8, 16, 24, 32, 64 (dense + MoE + GEGLU + clamped SWIGLU)
     run_fused_and_unfused_test<GGML_TYPE_IQ4_NL,  8>("IQ4_NL", 512, 256, 21, true,  false, GGML_GLU_OP_SWIGLU, 0.0f, &acc);
@@ -595,6 +803,15 @@ int main(int argc, char ** argv) {
     run_fused_and_unfused_test<GGML_TYPE_Q8_0, 16>("Q8_0", 512, 256, 41, true,  false, GGML_GLU_OP_SWIGLU, 0.0f, &acc);
     run_fused_and_unfused_test<GGML_TYPE_Q8_0, 16>("Q8_0", 512, 256, 41, true,  true,  GGML_GLU_OP_SWIGLU, 0.0f, &acc);
     run_fused_and_unfused_test<GGML_TYPE_Q8_0, 64>("Q8_0", 512, 512, 96, false, false, GGML_GLU_OP_SWIGLU, 0.0f, &acc);
+
+    // 7. Ragged 17-expert MoE GLU shapes (0/1/2/7/8/9/15/16/17/31/32/33/63/64-token tails + unrouted holes + canary guards)
+    run_ragged_moe_glu_test<GGML_TYPE_IQ4_NL,  8>("IQ4_NL", 512, 128);
+    run_ragged_moe_glu_test<GGML_TYPE_IQ4_NL, 16>("IQ4_NL", 512, 384);
+    run_ragged_moe_glu_test<GGML_TYPE_Q4_K,   16>("Q4_K",   512, 384);
+    run_ragged_moe_glu_test<GGML_TYPE_Q4_K,   32>("Q4_K",   512, 256);
+    run_ragged_moe_glu_test<GGML_TYPE_Q2_K,   16>("Q2_K",   512, 256);
+    run_ragged_moe_glu_test<GGML_TYPE_Q3_K,   16>("Q3_K",   512, 256);
+    run_ragged_moe_glu_test<GGML_TYPE_Q8_0,   16>("Q8_0",   512, 256);
 
     if (dump_path) {
         FILE * fp = std::fopen(dump_path, "wb");

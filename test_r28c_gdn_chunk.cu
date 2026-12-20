@@ -258,14 +258,18 @@ static void verify_gdn_case(int64_t n_tokens, int n_rep_val, bool rep_keep_val, 
 
 int main(int argc, char ** argv) {
     const bool bench = (argc > 1 && std::strcmp(argv[1], "--bench") == 0);
-    verify_gdn_case<false, false, false>(15,  0, false, false, false);
-    verify_gdn_case<false, false, true >(16,  0, false, false, false);
-    verify_gdn_case<false, false, true >(17,  0, false, false, false);
+    // Exhaustive chunk boundary & tail matrix: T = 8, 15, 16, 17, 31, 32, 33 across non-prologue, prologue,
+    // saved-state (keep_rs_t=true), and partial speculative replay (with and without intermediate snapshot stores).
+    for (int64_t T : { 8LL, 15LL, 16LL, 17LL, 31LL, 32LL, 33LL }) {
+        verify_gdn_case<false, false, false>(T, 0,  false, false, false);
+        verify_gdn_case<false, false, true >(T, 0,  false, false, false);
+        verify_gdn_case<true,  false, false>(T, 0,  false, false, false);
+        verify_gdn_case<false, true,  false>(T, 3,  false, true,  false);
+        verify_gdn_case<false, true,  true >(T, 3,  true,  true,  false);
+        verify_gdn_case<false, true,  true >(T, 18, false, false, false);
+    }
     verify_gdn_case<false, false, true >(448, 0, false, false, bench);
     verify_gdn_case<false, false, true >(449, 0, false, false, false);
-    verify_gdn_case<true,  false, false>(33,  0, false, false, false);
-    verify_gdn_case<false, true,  true >(35, 19, false, true,  false);
-    verify_gdn_case<false, true,  true >(35,  5, true,  true,  false);
     verify_gdn_case<false, true,  true >(448, 0, false, true,  bench);
     printf("ALL test_r28c_gdn_chunk checks PASSED!\n");
     return 0;
