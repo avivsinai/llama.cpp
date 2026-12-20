@@ -1224,10 +1224,15 @@ extern "C" {
     // Copy rows of the h_nextn device buffer to or from host memory, ordered after the last decode and its readers
     LLAMA_API bool llama_get_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, float * out);
     LLAMA_API bool llama_set_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);
+    // Copy rows within the h_nextn device buffer asynchronously on the device backend (no host stall)
+    LLAMA_API bool llama_copy_embeddings_nextn_rows(struct llama_context * ctx, int64_t src_row0, int64_t dst_row0, int64_t n_rows);
 
     // Read the state rows of batches (see llama_batch_ext_set_embd_state_row()) from the h_nextn device buffer of ctx_src.
     // Returns whether decode accepts batches with state rows.
     LLAMA_API bool llama_set_ctx_state_src(struct llama_context * ctx, struct llama_context * ctx_src);
+
+    // Write masked MTP output h_nextn rows of ctx directly into ctx_state_src's h_nextn device buffer at row_base + seq_id (< 0 disables).
+    LLAMA_API bool llama_set_ctx_state_dst_row_base(struct llama_context * ctx, int32_t row_base);
 
     // The paired context (llama_context_params::ctx_other), e.g. the target context of a draft context; may be nullptr
     LLAMA_API struct llama_context * llama_get_ctx_other(struct llama_context * ctx);

@@ -2274,6 +2274,22 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     }
 
     // allocate graph
+    if (ggml_gallocr_plan_cache_is_enabled(sched->galloc)) {
+        bool plan_switched = false;
+        const int plan_idx = ggml_gallocr_find_plan_n(
+            sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids, &plan_switched);
+        if (plan_idx >= 0) {
+            if (plan_switched) {
+                for (int i = 0; i < sched->n_backends; i++) {
+                    ggml_backend_synchronize(sched->backends[i]);
+                }
+            }
+            if (ggml_gallocr_activate_and_alloc_plan(sched->galloc, plan_idx, &sched->graph)) {
+                return true;
+            }
+        }
+    }
+
     if (backend_ids_changed || !ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: failed to allocate graph, reserving (backend_ids_changed = %d)\n", __func__, backend_ids_changed);
@@ -2323,6 +2339,10 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     struct ggml_tensor * input = split->inputs[input_id].tensor;
     ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
     struct ggml_tensor * input_cpy = ggml_backend_sched_split_input_copy(sched, split, input_id);
+
+    if (ggml_nbytes(input) == 0) {
+        return false;
+    }
 
     // read before the previous split, wait for the copy only
     if (split == &sched->splits[sched->prefetch_split]) {

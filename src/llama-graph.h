@@ -186,6 +186,20 @@ public:
     ggml_tensor * idxs = nullptr; // I64 [n_batch]
 };
 
+// destination row in ctx_state_src->h_nextn_dev (row_base + seq_id) for each masked MTP output row
+class llm_graph_input_state_dst_idxs : public llm_graph_input_i {
+public:
+    explicit llm_graph_input_state_dst_idxs(int32_t row_base) : row_base(row_base) {}
+    virtual ~llm_graph_input_state_dst_idxs() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    const int32_t row_base = -1;
+    ggml_tensor * idxs     = nullptr; // I64 [n_outputs]
+};
+
 class llm_graph_input_pos : public llm_graph_input_i {
 public:
     llm_graph_input_pos(uint32_t n_pos_per_embd, llama_rope_section_order rope_section_order = LLAMA_ROPE_SECTION_ORDER_TYXZ)
@@ -982,7 +996,8 @@ struct llm_graph_params {
         }
 
         // TODO: https://github.com/ggml-org/llama.cpp/pull/24340#discussion_r3448035248
-        if (cparams.nextn_layer_offset != other.cparams.nextn_layer_offset) {
+        if (cparams.nextn_layer_offset != other.cparams.nextn_layer_offset ||
+            cparams.state_dst_row_base != other.cparams.state_dst_row_base) {
             return false;
         }
 

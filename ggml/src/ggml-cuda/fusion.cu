@@ -1721,6 +1721,362 @@ static int ggml_cuda_try_fuse_situ(ggml_backend_cuda_context * cuda_ctx, ggml_cg
     return n - 1;
 }
 
+static bool ggml_cuda_sm52_mtp_fuse_pre_enabled() {
+    static const bool val = []() {
+        const char * env = std::getenv("GGML_CUDA_SM52_MTP_FUSE_PRE");
+        return env != nullptr && env[0] != '\0' && std::atoi(env) != 0;
+    }();
+    return val;
+}
+
+// Fused MTP eh_in pre-projection:
+//   e_norm = rms_norm(tok_embd, eps_e) * enorm -> reshape [n_embd, 1, n_tokens] -> repeat [n_embd, hc, n_tokens]
+//   h      = [get_rows(h_src, h_rows) or h_src]
+//   h_norm = rms_norm(h, eps_h) * hnorm        -> reshape [n_embd, hc, n_tokens]
+//   eh_in  = concat(e_norm, h_norm, dim=0)     -> [2*n_embd, hc, n_tokens] (+ optional Q8_1 cache emission)
+// Uses the exact float4 block_reduce<SUM, 1024> tree of rms_norm_f32 (0-ULP bit-exact with unfused chain).
+static __global__ void __launch_bounds__(1024, 1)
+k_mtp_pre_proj_f32(const float * __restrict__   tok_embd,
+                   const float * __restrict__   enorm,
+                   const float * __restrict__   h_src,
+                   const int32_t * __restrict__ h_rows,
+                   const float * __restrict__   hnorm,
+                   float * __restrict__         dst,
+                   block_q8_1 * __restrict__    q8_1_dst,
+                   const int                    n_embd,
+                   const int                    hc,
+                   const size_t                 nb_e1,
+                   const size_t                 nb_h1,
+                   const float                  eps_e,
+                   const float                  eps_h) {
+    ggml_cuda_pdl_lc();
+    const int token = blockIdx.x;
+    const int tid   = threadIdx.x;
+
+    __shared__ float2 s_sum2[32];
+
+    ggml_cuda_pdl_sync();
+
+    const int n4_e = n_embd / 4;
+    const int n4_h = (n_embd * hc) / 4;
+
+    float4 xe    = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float  tmp_e = 0.0f;
+    if (tid < n4_e) {
+        const float * ec = (const float *) ((const char *) tok_embd + (size_t) token * nb_e1);
+        xe    = ((const float4 *) ec)[tid];
+        tmp_e = xe.x*xe.x + xe.y*xe.y + xe.z*xe.z + xe.w*xe.w;
+    }
+
+    const int64_t h_row  = h_rows ? (int64_t) h_rows[token] : (int64_t) token;
+    const float * hc_ptr = (const float *) ((const char *) h_src + (size_t) h_row * nb_h1);
+
+    float4 xh[4];
+    float  tmp_h = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int idx = tid + k * 1024;
+        if (idx < n4_h) {
+            xh[k] = ((const float4 *) hc_ptr)[idx];
+            tmp_h += xh[k].x*xh[k].x + xh[k].y*xh[k].y + xh[k].z*xh[k].z + xh[k].w*xh[k].w;
+        }
+    }
+
+    const float2 sums    = block_reduce<block_reduce_method::SUM, 1024>(make_float2(tmp_e, tmp_h), s_sum2);
+    const float  scale_e = rsqrtf(sums.x / (float) n_embd + eps_e);
+    const float  scale_h = rsqrtf(sums.y / (float) (n_embd * hc) + eps_h);
+
+    const int row_len4   = (2 * n_embd) / 4;
+    const int row_q8_len = (2 * n_embd) / QK8_1;
+    const int e_q8_len   = n_embd / QK8_1;
+
+    float4 *     dst4_tok = ((float4 *) dst) + (size_t) token * hc * row_len4;
+    block_q8_1 * q8_tok   = q8_1_dst ? (q8_1_dst + (size_t) token * hc * row_q8_len) : nullptr;
+
+    if (tid < n4_e) {
+        const float4 me = ((const float4 *) enorm)[tid];
+        const float4 re = make_float4((scale_e * xe.x) * me.x,
+                                      (scale_e * xe.y) * me.y,
+                                      (scale_e * xe.z) * me.z,
+                                      (scale_e * xe.w) * me.w);
+        for (int c = 0; c < hc; ++c) {
+            dst4_tok[c * row_len4 + tid] = re;
+        }
+        if (q8_tok != nullptr) {
+            float amax = fmaxf(fmaxf(fabsf(re.x), fabsf(re.y)), fmaxf(fabsf(re.z), fabsf(re.w)));
+            amax = warp_reduce_max<8>(amax);
+            const float d = amax / 127.0f;
+            const int8_t q0 = amax == 0.0f ? 0 : (int8_t) roundf(re.x / d);
+            const int8_t q1 = amax == 0.0f ? 0 : (int8_t) roundf(re.y / d);
+            const int8_t q2 = amax == 0.0f ? 0 : (int8_t) roundf(re.z / d);
+            const int8_t q3 = amax == 0.0f ? 0 : (int8_t) roundf(re.w / d);
+            const int sum = warp_reduce_sum_impl<int, 8>(int(q0) + int(q1) + int(q2) + int(q3));
+            const char4 q4 = make_char4(q0, q1, q2, q3);
+            const half2 ds = make_half2(d, d * sum);
+            for (int c = 0; c < hc; ++c) {
+                block_q8_1 & blk = q8_tok[c * row_q8_len + (tid >> 3)];
+                ((char4 *) blk.qs)[tid & 7] = q4;
+                if ((tid & 7) == 0) {
+                    blk.ds = ds;
+                }
+            }
+        }
+    }
+
+    const float4 * mh4 = (const float4 *) hnorm;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int idx = tid + k * 1024;
+        if (idx < n4_h) {
+            const float4 mh = mh4[idx];
+            const float4 rh = make_float4((scale_h * xh[k].x) * mh.x,
+                                          (scale_h * xh[k].y) * mh.y,
+                                          (scale_h * xh[k].z) * mh.z,
+                                          (scale_h * xh[k].w) * mh.w);
+            const int c    = idx / n4_e;
+            const int off4 = idx - c * n4_e;
+            dst4_tok[c * row_len4 + n4_e + off4] = rh;
+
+            if (q8_tok != nullptr) {
+                float amax = fmaxf(fmaxf(fabsf(rh.x), fabsf(rh.y)), fmaxf(fabsf(rh.z), fabsf(rh.w)));
+                amax = warp_reduce_max<8>(amax);
+                const float d = amax / 127.0f;
+                const int8_t q0 = amax == 0.0f ? 0 : (int8_t) roundf(rh.x / d);
+                const int8_t q1 = amax == 0.0f ? 0 : (int8_t) roundf(rh.y / d);
+                const int8_t q2 = amax == 0.0f ? 0 : (int8_t) roundf(rh.z / d);
+                const int8_t q3 = amax == 0.0f ? 0 : (int8_t) roundf(rh.w / d);
+                const int sum = warp_reduce_sum_impl<int, 8>(int(q0) + int(q1) + int(q2) + int(q3));
+                block_q8_1 & blk = q8_tok[c * row_q8_len + e_q8_len + (off4 >> 3)];
+                ((char4 *) blk.qs)[off4 & 7] = make_char4(q0, q1, q2, q3);
+                if ((off4 & 7) == 0) {
+                    blk.ds = make_half2(d, d * sum);
+                }
+            }
+        }
+    }
+}
+
+struct ggml_cuda_mtp_pre_proj_match {
+    const ggml_tensor * tok_embd = nullptr;
+    const ggml_tensor * enorm    = nullptr;
+    const ggml_tensor * h_src    = nullptr;
+    const ggml_tensor * h_rows   = nullptr;
+    const ggml_tensor * hnorm    = nullptr;
+    ggml_tensor *       eh_in    = nullptr;
+    float               eps_e    = 0.0f;
+    float               eps_h    = 0.0f;
+    int                 n_embd   = 0;
+    int                 hc       = 0;
+    int                 n_tokens = 0;
+    int                 n_ops    = 0;
+};
+
+static bool ggml_cuda_match_mtp_pre_proj(ggml_cgraph * cgraph, int i, ggml_cuda_mtp_pre_proj_match & m) {
+    if (!ggml_cuda_sm52_mtp_fuse_pre_enabled()) {
+        return false;
+    }
+    if (i + 8 > cgraph->n_nodes || cgraph->nodes[i]->op != GGML_OP_RMS_NORM) {
+        return false;
+    }
+
+    static constexpr ggml_op ops9[9] = {
+        GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_REPEAT,
+        GGML_OP_GET_ROWS, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_CONCAT,
+    };
+    static constexpr ggml_op ops8[8] = {
+        GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_REPEAT,
+        GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_CONCAT,
+    };
+
+    bool has_h_get = false;
+    int  n_ops     = 0;
+    if (i + 9 <= cgraph->n_nodes && cgraph->nodes[i + 4]->op == GGML_OP_GET_ROWS) {
+        bool ok = true;
+        for (int k = 0; k < 9; ++k) {
+            if (cgraph->nodes[i + k]->op != ops9[k]) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            has_h_get = true;
+            n_ops     = 9;
+        }
+    }
+    if (n_ops == 0) {
+        bool ok = true;
+        for (int k = 0; k < 8; ++k) {
+            if (cgraph->nodes[i + k]->op != ops8[k]) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) {
+            return false;
+        }
+        has_h_get = false;
+        n_ops     = 8;
+    }
+
+    const int out_idx = i + n_ops - 1;
+    if (!ggml_can_fuse_subgraph(cgraph, i, n_ops, has_h_get ? ops9 : ops8, &out_idx, 1)) {
+        return false;
+    }
+
+    const ggml_tensor * e_rms = cgraph->nodes[i + 0];
+    const ggml_tensor * e_mul = cgraph->nodes[i + 1];
+    const ggml_tensor * e_rsh = cgraph->nodes[i + 2];
+    const ggml_tensor * e_rep = cgraph->nodes[i + 3];
+    const ggml_tensor * h_get = has_h_get ? cgraph->nodes[i + 4] : nullptr;
+    const ggml_tensor * h_rms = cgraph->nodes[i + (has_h_get ? 5 : 4)];
+    const ggml_tensor * h_mul = cgraph->nodes[i + (has_h_get ? 6 : 5)];
+    const ggml_tensor * h_rsh = cgraph->nodes[i + (has_h_get ? 7 : 6)];
+    ggml_tensor *       eh_in = cgraph->nodes[out_idx];
+
+    const ggml_tensor * tok_embd = e_rms->src[0];
+    const ggml_tensor * enorm    = (e_mul->src[0] == e_rms) ? e_mul->src[1] : (e_mul->src[1] == e_rms ? e_mul->src[0] : nullptr);
+    const ggml_tensor * hnorm    = (h_mul->src[0] == h_rms) ? h_mul->src[1] : (h_mul->src[1] == h_rms ? h_mul->src[0] : nullptr);
+    if (!tok_embd || !enorm || !hnorm) {
+        return false;
+    }
+
+    const int64_t n_embd   = tok_embd->ne[0];
+    const int64_t n_tokens = tok_embd->ne[1];
+    const int64_t hc       = e_rep->ne[1];
+    if (n_embd <= 0 || (n_embd % 32) != 0 || n_embd > 4096 ||
+        hc < 1 || hc > 4 || (n_embd * hc) > 16384 || n_tokens < 0) {
+        return false;
+    }
+
+    if (tok_embd->type != GGML_TYPE_F32 || enorm->type != GGML_TYPE_F32 ||
+        hnorm->type != GGML_TYPE_F32 || eh_in->type != GGML_TYPE_F32 ||
+        tok_embd->ne[2] != 1 || tok_embd->ne[3] != 1 || tok_embd->nb[0] != sizeof(float) || (tok_embd->nb[1] % 16) != 0 ||
+        enorm->ne[0] != n_embd || enorm->ne[1] != 1 || enorm->ne[2] != 1 || enorm->ne[3] != 1 || !ggml_is_contiguous(enorm) ||
+        hnorm->ne[0] != n_embd * hc || hnorm->ne[1] != 1 || hnorm->ne[2] != 1 || hnorm->ne[3] != 1 || !ggml_is_contiguous(hnorm)) {
+        return false;
+    }
+
+    if (e_rsh->src[0] != e_mul || e_rep->src[0] != e_rsh ||
+        e_rsh->ne[0] != n_embd || e_rsh->ne[1] != 1 || e_rsh->ne[2] != n_tokens || e_rsh->ne[3] != 1 ||
+        e_rep->ne[0] != n_embd || e_rep->ne[1] != hc || e_rep->ne[2] != n_tokens || e_rep->ne[3] != 1) {
+        return false;
+    }
+
+    const ggml_tensor * h_src  = nullptr;
+    const ggml_tensor * h_rows = nullptr;
+    if (has_h_get) {
+        if (h_rms->src[0] != h_get) {
+            return false;
+        }
+        h_src  = h_get->src[0];
+        h_rows = h_get->src[1];
+        if (!h_src || !h_rows || h_src->type != GGML_TYPE_F32 || h_rows->type != GGML_TYPE_I32 ||
+            h_src->ne[0] != n_embd * hc || h_src->ne[2] != 1 || h_src->ne[3] != 1 ||
+            h_src->nb[0] != sizeof(float) || (h_src->nb[1] % 16) != 0 ||
+            h_rows->ne[0] != n_tokens || h_rows->ne[1] != 1 || h_rows->ne[2] != 1 || h_rows->ne[3] != 1 ||
+            !ggml_is_contiguous(h_rows)) {
+            return false;
+        }
+    } else {
+        h_src = h_rms->src[0];
+        if (!h_src || h_src->type != GGML_TYPE_F32 ||
+            h_src->ne[0] != n_embd * hc || h_src->ne[1] != n_tokens || h_src->ne[2] != 1 || h_src->ne[3] != 1 ||
+            h_src->nb[0] != sizeof(float) || (h_src->nb[1] % 16) != 0) {
+            return false;
+        }
+    }
+
+    if (h_rsh->src[0] != h_mul ||
+        h_rms->ne[0] != n_embd * hc || h_rms->ne[1] != n_tokens || h_rms->ne[2] != 1 || h_rms->ne[3] != 1 ||
+        h_rsh->ne[0] != n_embd || h_rsh->ne[1] != hc || h_rsh->ne[2] != n_tokens || h_rsh->ne[3] != 1) {
+        return false;
+    }
+
+    if (eh_in->src[0] != e_rep || eh_in->src[1] != h_rsh ||
+        ggml_get_op_params_i32(eh_in, 0) != 0 ||
+        eh_in->ne[0] != 2 * n_embd || eh_in->ne[1] != hc || eh_in->ne[2] != n_tokens || eh_in->ne[3] != 1 ||
+        !ggml_is_contiguous(eh_in)) {
+        return false;
+    }
+
+    m.tok_embd = tok_embd;
+    m.enorm    = enorm;
+    m.h_src    = h_src;
+    m.h_rows   = h_rows;
+    m.hnorm    = hnorm;
+    m.eh_in    = eh_in;
+    m.eps_e    = ggml_get_op_params_f32(e_rms, 0);
+    m.eps_h    = ggml_get_op_params_f32(h_rms, 0);
+    m.n_embd   = (int) n_embd;
+    m.hc       = (int) hc;
+    m.n_tokens = (int) n_tokens;
+    m.n_ops    = n_ops;
+    return true;
+}
+
+static int ggml_cuda_try_fuse_mtp_pre_proj(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    ggml_cuda_mtp_pre_proj_match m;
+    if (!ggml_cuda_match_mtp_pre_proj(cgraph, i, m)) {
+        return 0;
+    }
+    if (m.n_tokens == 0) {
+        return m.n_ops - 1;
+    }
+
+    const int out_idx = i + m.n_ops - 1;
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, m.n_ops, &out_idx, 1) ||
+        !ggml_cuda_is_aligned(m.tok_embd, 16) || !ggml_cuda_is_aligned(m.enorm, 16) ||
+        !ggml_cuda_is_aligned(m.h_src, 16)    || !ggml_cuda_is_aligned(m.hnorm, 16) ||
+        !ggml_cuda_is_aligned(m.eh_in, 16)) {
+        return 0;
+    }
+
+    ggml_cuda_q8_1_cache * q8_cache = nullptr;
+    block_q8_1 *           q8_1_dst = nullptr;
+    const int64_t          ne0      = m.eh_in->ne[0];
+    const int64_t          ne0_pad  = GGML_PAD(ne0, MATRIX_ROW_PADDING);
+    if (cuda_ctx->curr_stream_no == 0 &&
+        ne0 == ne0_pad &&
+        ggml_cuda_q8_1_cache::enabled() &&
+        ggml_cuda_q8_1_cache::rms_fuse_enabled()) {
+        const size_t q8_bytes = (size_t) ((int64_t) m.hc * m.n_tokens * ne0_pad) * sizeof(block_q8_1) / QK8_1;
+        if (q8_bytes <= ggml_cuda_q8_1_cache::MAX_CACHE_BYTES) {
+            q8_cache = ggml_cuda_get_q8_1_cache(cuda_ctx);
+            if (q8_cache != nullptr) {
+                q8_1_dst = (block_q8_1 *) q8_cache->ensure(cuda_ctx->device, q8_bytes, cuda_ctx->stream());
+            }
+        }
+    }
+
+    const ggml_cuda_kernel_launch_params lp{ dim3((unsigned) m.n_tokens, 1, 1), dim3(1024, 1, 1), 0, cuda_ctx->stream() };
+    ggml_cuda_kernel_launch(k_mtp_pre_proj_f32, lp,
+        (const float *) m.tok_embd->data,
+        (const float *) m.enorm->data,
+        (const float *) m.h_src->data,
+        m.h_rows ? (const int32_t *) m.h_rows->data : nullptr,
+        (const float *) m.hnorm->data,
+        (float *) m.eh_in->data,
+        q8_1_dst,
+        m.n_embd,
+        m.hc,
+        m.tok_embd->nb[1],
+        m.h_src->nb[1],
+        m.eps_e,
+        m.eps_h);
+
+    if (q8_cache != nullptr && q8_1_dst != nullptr) {
+        const size_t ts = ggml_type_size(m.eh_in->type);
+        q8_cache->record(m.eh_in,
+            m.eh_in->nb[1] / ts,
+            m.eh_in->nb[2] / ts,
+            m.eh_in->nb[3] / ts,
+            ne0_pad);
+        q8_cache->rms_fills++;
+    }
+
+    return m.n_ops - 1;
+}
+
 // depth mix: [RMS_NORM(cur)] -> CONCAT(stack, norm) -> [REPEAT(query)] -> MUL_MAT -> SOFT_MAX, TRANSPOSE -> CONT -> MUL_MAT
 static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     const ggml_tensor * node     = cgraph->nodes[i];
@@ -2783,6 +3139,9 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
         case GGML_OP_CONT:
             return ggml_cuda_try_fuse_loop_ctrl(cuda_ctx, cgraph, i);
         case GGML_OP_RMS_NORM:
+            if (int n = ggml_cuda_try_fuse_mtp_pre_proj(cuda_ctx, cgraph, i)) {
+                return n;
+            }
             return ggml_cuda_try_fuse_depth_mix(cuda_ctx, cgraph, i);
         case GGML_OP_MUL:
         case GGML_OP_L2_NORM:
@@ -3977,6 +4336,14 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 cgraph->nodes[i + 2]->src[0] != cgraph->nodes[i + 2]->src[1]) {
                 add_alloc_deps(i, i + 2);
                 i += 2;
+                continue;
+            }
+        }
+        if (cgraph->nodes[i]->op == GGML_OP_RMS_NORM) {
+            ggml_cuda_mtp_pre_proj_match mtp_m;
+            if (ggml_cuda_match_mtp_pre_proj(cgraph, i, mtp_m)) {
+                add_alloc_deps(i, i + mtp_m.n_ops - 1);
+                i += mtp_m.n_ops - 1;
                 continue;
             }
         }

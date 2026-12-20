@@ -448,6 +448,9 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
 
     # Needs non-public ggml{,-backend}-impl.h
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
+
+    # Needs non-public src/ headers for synthetic qwen4exp+MTP in-memory model construction
+    llama_build_and_test(test-r28b-mtp.cpp  LABEL "behavior backend"  LINK llama-common)
 endif()
 
 llama_build(test-export-graph-ops.cpp)

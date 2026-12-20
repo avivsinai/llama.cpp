@@ -71,6 +71,20 @@ GGML_API bool ggml_gallocr_reserve_n(
 // returns false if using multiple buffers and a re-allocation is needed (call ggml_gallocr_reserve_n first to set the node buffers)
 GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph);
 
+// Optional multi-topology plan cache (enabled via GGML_GALLOCR_PLAN_CACHE=1):
+// preserves reserved worst-case allocation plans across transient topology switches (e.g. QSA short-context prefix_mask <-> full top-k).
+GGML_API bool ggml_gallocr_plan_cache_is_enabled(ggml_gallocr_t galloc);
+GGML_API int  ggml_gallocr_find_plan_n(
+    ggml_gallocr_t galloc,
+    struct ggml_cgraph * graph,
+    const int * node_buffer_ids,
+    const int * leaf_buffer_ids,
+    bool * plan_switched);
+GGML_API bool ggml_gallocr_activate_and_alloc_plan(
+    ggml_gallocr_t galloc,
+    int plan_idx,
+    struct ggml_cgraph * graph);
+
 GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
 
 // Utils

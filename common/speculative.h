@@ -101,6 +101,9 @@ void common_speculative_draft(common_speculative * spec);
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
 
+// true if draft-mtp already evaluated and retained target-conditioned KV/kpool state at pos0 in ctx_dft
+bool common_speculative_dft_pos0_ready(const common_speculative * spec, llama_seq_id seq_id, llama_pos pos0);
+
 // (optional) get/set internal state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
 void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
