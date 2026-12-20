@@ -459,8 +459,26 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
         return false;
     }
 
-    // NVIDIA only: the fused write-back relies on the MMA accumulator layout.
-    return turing_mma_available(ggml_cuda_info().devices[device].cc);
+    // NVIDIA: Turing+ uses MMA accumulator write-back; sm_50..sm_70 uses DP4A/XMAD row-pair write-back when GGML_CUDA_SM52_MMQ_FUSE_GLU=1.
+    const int cc = ggml_cuda_info().devices[device].cc;
+    if (turing_mma_available(cc)) {
+        static const bool fuse_all_mma = []() {
+            const char * env = std::getenv("GGML_CUDA_MMQ_FUSE_GLU_ALL");
+            return env != nullptr && env[0] != '\0' && std::atoi(env) != 0;
+        }();
+        if (!fuse_all_mma && (x_up->type == GGML_TYPE_Q2_K || x_up->type == GGML_TYPE_Q3_K || x_up->type == GGML_TYPE_IQ4_NL)) {
+            return false;
+        }
+        return true;
+    }
+    if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 500) {
+        static const bool sm52_fuse_glu = []() {
+            const char * env = std::getenv("GGML_CUDA_SM52_MMQ_FUSE_GLU");
+            return env != nullptr && env[0] != '\0' && std::atoi(env) != 0;
+        }();
+        return sm52_fuse_glu;
+    }
+    return false;
 }
 
 static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {

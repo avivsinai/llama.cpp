@@ -523,6 +523,9 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
             if (strcmp(v, "auto") == 0 || strcmp(v, "AUTO") == 0) return 3;
             return atoi(v);
         }();
+        if (sm52_mmq == 5 && cc >= 500) {
+            return n_experts > 0 || ne11 <= 64 || type == GGML_TYPE_Q8_0;
+        }
         if (sm52_mmq == 4 && cc >= 500) {
             return n_experts > 0 || ne11 <= 64;
         }
