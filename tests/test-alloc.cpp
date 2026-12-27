@@ -1,6 +1,6 @@
 #include "ggml-alloc.h"
 #include "../ggml/src/ggml-backend-impl.h"
-#include "ggml-cpu.h"
+#include "ggml-backend.h"
 #include "ggml-cpp.h"
 #include "../ggml/src/ggml-impl.h"
 #include "ggml.h"
@@ -1218,9 +1218,15 @@ static void set_plan_cache_env(const char * val) {
 static void test_plan_cache_aliasing_and_topology() {
     set_plan_cache_env("1");
 
-    ggml_backend_ptr cpu_backend(ggml_backend_cpu_init());
+    if (!ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
+        ggml_backend_load_all();
+    }
+    ggml_backend_ptr cpu_backend(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
     GGML_ASSERT(cpu_backend != nullptr);
-    ggml_backend_cpu_set_n_threads(cpu_backend.get(), 1);
+    auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(cpu_backend.get()));
+    auto set_n_threads = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads");
+    GGML_ASSERT(set_n_threads);
+    set_n_threads(cpu_backend.get(), 1);
     ggml_backend_buffer_type_t cpu_buft = ggml_backend_get_default_buffer_type(cpu_backend.get());
 
     constexpr int N = 16;
