@@ -81,6 +81,7 @@ struct server_prompt_data {
 struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
+    llama_pos pos_min = -1; // earliest position in the saved target state, or unknown
 
     size_t size() const {
         size_t res = data.size();
@@ -111,7 +112,14 @@ struct server_prompt_cache {
 
     size_t n_tokens() const;
 
-    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+    struct restore_target {
+        const server_tokens & tokens;
+        const std::vector<common_adapter_lora_info> & lora;
+        int32_t n_swa = 0;
+    };
+
+    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft,
+                                     const restore_target * next = nullptr);
 
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
     // lcp: the common prefix of that state with `tokens_new`

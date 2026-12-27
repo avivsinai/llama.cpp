@@ -435,6 +435,113 @@ static void test_server_prompt_reuse(testing & t) {
     });
 }
 
+static void test_prompt_cache_eviction(testing & t) {
+    auto make = [](llama_tokens tokens) {
+        server_prompt prompt;
+        prompt.tokens = server_tokens(tokens, false);
+        return prompt;
+    };
+    const auto a = make({1, 2});
+    const auto b = make({3, 4});
+    const auto c = make({5, 6});
+    const server_prompt_cache::restore_target next_a{a.tokens, a.lora};
+    const server_prompt_cache::restore_target next_b{b.tokens, b.lora};
+
+    t.test("next prompt would be evicted", [&](testing & t) {
+        server_prompt_cache cache(0, 0);
+        cache.limit_size = 10;
+        cache.alloc(a, 4, 1)->pos_min = 0;
+        cache.alloc(b, 3, 2)->pos_min = 0;
+        t.assert_true("decline save", cache.alloc(c, 1, 0, &next_a) == nullptr);
+        t.assert_true("both entries intact", cache.size() == 10 && cache.states.size() == 2);
+        t.assert_true("still a hit", cache.has_better(c, a.tokens, a.lora));
+
+        t.assert_true("older unrelated entry can go", cache.alloc(c, 3, 2, &next_b) != nullptr);
+        t.assert_true("FIFO order", !cache.has_better(c, a.tokens, a.lora) && cache.has_better(c, b.tokens, b.lora));
+        t.assert_equal("exact fit", (size_t) 10, cache.size());
+    });
+
+    t.test("multiple victims and shorter prefixes", [&](testing & t) {
+        server_prompt_cache cache(0, 0);
+        cache.limit_size = 12;
+        cache.alloc(a, 2, 0)->pos_min = 0;
+        cache.alloc(b, 5, 1)->pos_min = 0;
+        cache.alloc(make({5}), 4, 0);
+        t.assert_true("would lose second entry", cache.alloc(c, 6, 1, &next_b) == nullptr);
+        t.assert_true("no partial eviction", cache.size() == 12 && cache.states.size() == 3);
+        t.assert_true("replace shorter prefix", cache.alloc(c, 3, 1, &next_a) != nullptr);
+        t.assert_true("kept first entry", cache.has_better(c, a.tokens, a.lora) && cache.size() == 12);
+    });
+
+    t.test("recurrent checkpoint and speculative state count towards the limit", [&](testing & t) {
+        server_prompt_cache cache(0, 0);
+        cache.limit_size = 15;
+        const auto incoming = make({1, 2, 3, 4, 7});
+        const server_prompt_cache::restore_target next{incoming.tokens, incoming.lora};
+        auto old = make({1, 2, 3, 4, 5, 6});
+        auto ckpt = std::make_shared<common_prompt_checkpoint>();
+        ckpt->pos_min = ckpt->pos_max = 2;
+        ckpt->n_tokens = 3;
+        ckpt->data_tgt.resize(3);
+        ckpt->data_dft.resize(2);
+        ckpt->data_spec.resize(1);
+        old.checkpoints.push_back(ckpt);
+        auto * state = cache.alloc(old, 3, 2);
+        state->data.spec.resize(1);
+        state->pos_min = 5;
+        t.assert_equal("all state bytes", (size_t) 12, cache.size());
+        t.assert_true("one byte over", cache.alloc(c, 3, 1, &next) == nullptr);
+        t.assert_true("exact fit", cache.alloc(c, 2, 1, &next) != nullptr && cache.size() == 15);
+    });
+
+    t.test("no additional reusable token", [&](testing & t) {
+        server_prompt_cache cache(0, 0);
+        cache.limit_size = 4;
+        cache.alloc(a, 4, 0)->pos_min = 0;
+        const auto live = make({1, 3, 4});
+        t.assert_true("last token needs logits", cache.alloc(live, 4, 0, &next_a) != nullptr);
+        const server_prompt_cache::restore_target next{live.tokens, live.lora};
+        t.assert_true("missing position", cache.alloc(c, 4, 0, &next) != nullptr);
+    });
+
+    t.test("unusable recurrent match", [&](testing & t) {
+        server_prompt_cache cache(0, 0);
+        cache.limit_size = 4;
+        auto * state = cache.alloc(make({1, 2, 3, 4}), 4, 0);
+        state->pos_min = 3;
+        t.assert_true("raw match", cache.has_better(c, a.tokens, a.lora));
+        t.assert_true("no checkpoint before edit", cache.alloc(c, 4, 0, &next_a) != nullptr);
+    });
+
+    t.test("checkpoint is worse than the current prefix", [&](testing & t) {
+        server_prompt_cache cache(0, 0);
+        cache.limit_size = 4;
+        const auto live = make({1, 2, 3, 8, 9, 10});
+        const auto incoming = make({1, 2, 3, 4, 7});
+        const server_prompt_cache::restore_target next{incoming.tokens, incoming.lora};
+        auto * state = cache.alloc(make({1, 2, 3, 4, 5, 6}), 4, 0);
+        state->pos_min = 5;
+        auto ckpt = std::make_shared<common_prompt_checkpoint>();
+        ckpt->pos_min = ckpt->pos_max = 1;
+        ckpt->n_tokens = 2;
+        state->prompt.checkpoints.push_back(ckpt);
+        t.assert_true("longer raw match", cache.has_better(live, incoming.tokens, incoming.lora));
+        t.assert_true("shorter reusable prefix", cache.alloc(live, 4, 0, &next) != nullptr);
+    });
+
+    t.test("other adapter and no incoming request", [&](testing & t) {
+        server_prompt_cache cache(0, 0);
+        cache.limit_size = 4;
+        auto other = make({1, 2});
+        common_adapter_lora_info adapter{};
+        other.lora.push_back(adapter);
+        cache.alloc(other, 4, 0)->pos_min = 0;
+        t.assert_true("incompatible hit does not block save", cache.alloc(b, 4, 0, &next_a) != nullptr);
+        t.assert_true("idle save still evicts", cache.alloc(c, 4, 0) != nullptr);
+        t.assert_true("newest entry", cache.has_better(a, c.tokens, c.lora) && cache.size() == 4);
+    });
+}
+
 static void test_lora_helpers(testing & t) {
     // only pointer identity is used, never dereferenced
     auto * p0 = reinterpret_cast<llama_adapter_lora *>(0x10);
@@ -1204,6 +1311,7 @@ int main(int argc, char ** argv) {
     t.test("json_helpers",  test_json_helpers);
     t.test("lora_helpers",  test_lora_helpers);
     t.test("server_prompt_reuse", test_server_prompt_reuse);
+    t.test("prompt_cache_eviction", test_prompt_cache_eviction);
     t.test("server_pipe",   test_server_pipe);
     t.test("server_response_terminate", test_server_response_terminate);
     t.test("decision_escape", test_decision_escape);

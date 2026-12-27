@@ -352,7 +352,7 @@ struct server_slot {
 
     server_prompt prompt;
 
-    bool prompt_save(server_prompt_cache & prompt_cache) const {
+    bool prompt_save(server_prompt_cache & prompt_cache, const server_prompt_cache::restore_target * next = nullptr) const {
         if (prompt.tokens.size() == 0) {
             return false;
         }
@@ -367,10 +367,12 @@ struct server_slot {
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
-        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
+        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, next);
         if (cur == nullptr) {
             return false;
         }
+
+        cur->pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), id);
 
         const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
@@ -1876,9 +1878,12 @@ private:
 
         const int64_t t_start = ggml_time_us();
 
-        slot.prompt_save(*prompt_cache);
-
         const auto lora = get_task_lora(task);
+        const server_prompt_cache::restore_target next{task.tokens, lora, n_swa_reuse};
+        // Only predict reuse for ordinary prefix caching. Other modes can move the boundary at launch.
+        const bool use_prefix = task.params.cache_prompt && task.type == SERVER_TASK_TYPE_COMPLETION &&
+                                task.n_tokens_shared == 0 && task.params.n_cache_reuse == 0 && !lora_all_alora(lora);
+        slot.prompt_save(*prompt_cache, use_prefix ? &next : nullptr);
 
         if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
             slot.prompt_clear();
