@@ -166,6 +166,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--kv-unified-per-slot N` | context limit per parallel slot (default: unset, behavior unchanged).<br/>when set without -c/--ctx-size, the shared KV pool is sized to n_parallel*N<br/>(env: LLAMA_ARG_KV_UNIFIED_PER_SLOT) |
 | `-ctxcp, --ctx-checkpoints, --swa-checkpoints N` | max number of context checkpoints to create per slot (default: 32)[(more info)](https://github.com/ggml-org/llama.cpp/pull/15293)<br/>(env: LLAMA_ARG_CTX_CHECKPOINTS) |
 | `-cms, --checkpoint-min-step N` | minimum spacing between context checkpoints in tokens (default: 8192, 0 = no minimum)<br/>(env: LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT) |
+| `--checkpoint-prefix-margin N` | keep one checkpoint at least N tokens before the first user message (requires 4+ checkpoints, default: 0, 0 = disabled)<br/>(env: LLAMA_ARG_CHECKPOINT_PREFIX_MARGIN) |
 | `-cram, --cache-ram N` | set the maximum cache size in MiB (default: 8192, 0 for decision models, -1 - no limit, 0 - disable)[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)<br/>(env: LLAMA_ARG_CACHE_RAM) |
 | `-kvu, --kv-unified, -no-kvu, --no-kv-unified` | use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)<br/>(env: LLAMA_ARG_KV_UNIFIED) |
 | `--cache-idle-slots, --no-cache-idle-slots` | save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)<br/>(env: LLAMA_ARG_CACHE_IDLE_SLOTS) |
@@ -346,6 +347,22 @@ services:
       LLAMA_ARG_ENDPOINT_METRICS: 1
       LLAMA_ARG_PORT: 8080
 ```
+
+### Reusing a system prompt with a changing suffix
+
+For a hybrid or sliding-window model, a change just before the first user message
+can invalidate every saved checkpoint. If the system prompt has a long stable
+prefix followed by variable text, try `--ctx-checkpoints 8 --checkpoint-prefix-margin 128`.
+The server can then save state at the start of the batch containing the position
+128 tokens before the first user message. It still checks the actual shared tokens
+before restoring state. An edit earlier than that checkpoint can require full prefill.
+
+Choose a margin at least as long as the variable suffix, in tokens. Larger margins
+leave more input to evaluate on a hit. One early checkpoint counts against the
+per-slot limit and can displace a recent checkpoint. The extra checkpoint uses
+an existing batch start. This option needs prompt caching, a recognized first user message,
+at least four checkpoints and a nonempty batch boundary before the margin.
+Set the margin to zero (the default) to disable it.
 
 ### Multimodal support
 
