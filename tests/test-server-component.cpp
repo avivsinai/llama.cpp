@@ -356,6 +356,33 @@ static void test_server_prompt_reuse(testing & t) {
         return res;
     };
 
+    t.test("shared prefix before a variable system suffix", [&](testing & t) {
+        common_chat_msg_spans spans;
+        spans.add(COMMON_CHAT_ROLE_SYSTEM, 0, 96);
+        spans.add(COMMON_CHAT_ROLE_USER, 96, 8);
+        spans.add(COMMON_CHAT_ROLE_USER, 104, 6);
+        const int32_t limit = spans.first_user_message_pos() - 8;
+        t.assert_equal("before the first user", 88, limit);
+
+        auto prompt = make_prompt({});
+        t.assert_true("batch crosses margin", prompt.needs_prefix_checkpoint(80, limit));
+        t.assert_true("exact boundary", prompt.needs_prefix_checkpoint(88, limit));
+        t.assert_true("before margin", !prompt.needs_prefix_checkpoint(80, 110));
+        t.assert_true("past margin", !prompt.needs_prefix_checkpoint(89, limit));
+        t.assert_true("no empty checkpoint", !prompt.needs_prefix_checkpoint(0, limit));
+
+        // A full slot would lose all reusable state on an edit at token 90
+        // if it evicted the first checkpoint instead of the second.
+        auto full = make_prompt({{79, 79}, {95, 95}, {103, 103}, {105, 105}});
+        t.assert_true("no duplicate", !full.needs_prefix_checkpoint(80, limit));
+        t.assert_true("disabled uses FIFO", full.checkpoint_to_evict(-1) == full.checkpoints.begin());
+        t.assert_true("too late to protect", full.checkpoint_to_evict(79) == full.checkpoints.begin());
+        full.checkpoints.erase(full.checkpoint_to_evict(limit));
+        t.assert_equal("reuse before suffix", 80, full.get_reuse(90, true, 0, 109).n_past);
+        t.assert_equal("earlier edit invalidates", 0, full.get_reuse(70, true, 0, 109).n_past);
+        t.assert_equal("recent state preserved", 106, full.get_reuse(108, true, 0, 109).n_past);
+    });
+
     t.test("recurrent", [&](testing & t) {
         // a recurrent state holds one position: the live state is at 109, n_swa is 0
         const auto prompt = make_prompt({{95, 95}, {99, 99}, {105, 105}});

@@ -51,6 +51,21 @@ struct server_prompt {
     // pos_min: min position of the live state
     // n_past == 0 without a checkpoint means that nothing can be reused
     server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const;
+
+    // A checkpoint snapshots the state before the current batch. Use the batch
+    // crossing the limit, without splitting it or copying a restored checkpoint.
+    bool needs_prefix_checkpoint(int32_t batch_start, int32_t prefix_limit) const {
+        return 0 < batch_start && batch_start <= prefix_limit && prefix_limit < n_tokens() && checkpoints.empty();
+    }
+
+    // Keep one early checkpoint inside the same budget as the recent ones.
+    auto checkpoint_to_evict(int32_t prefix_limit) {
+        auto it = checkpoints.begin();
+        if (prefix_limit > 0 && checkpoints.size() > 1 && (*it)->n_tokens <= prefix_limit) {
+            ++it;
+        }
+        return it;
+    }
 };
 
 struct server_prompt_data {
