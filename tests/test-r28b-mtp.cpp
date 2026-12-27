@@ -218,7 +218,8 @@ static mtp_run_result run_mtp_session(
         bool plan_cache,
         bool dev_stage,
         bool skip_pos0,
-        bool with_sam = false) {
+        bool with_sam = false,
+        float draft_temp = 0.0f) {
     set_env_flag("GGML_GALLOCR_PLAN_CACHE", plan_cache ? "1" : "0");
     set_env_flag("LLAMA_MTP_DEV_STAGE",     dev_stage  ? "1" : "0");
     set_env_flag("LLAMA_MTP_SKIP_POS0",     skip_pos0  ? "1" : "0");
@@ -264,6 +265,7 @@ static mtp_run_result run_mtp_session(
     sparams.draft.n_min   = 0;
     sparams.draft.p_min   = 0.0f;
     sparams.draft.backend_sampling = false;
+    sparams.draft.probabilistic = draft_temp > 0.0f;
 
     common_speculative_ptr spec(common_speculative_init(sparams, 1));
     GGML_ASSERT(spec != nullptr);
@@ -328,6 +330,7 @@ static mtp_run_result run_mtp_session(
         const llama_pos pos0 = (llama_pos) history.size();
 
         llama_tokens draft;
+        std::vector<std::vector<llama_token_data>> candidates;
         auto & dp   = common_speculative_get_draft_params(spec.get(), 0);
         dp.drafting  = true;
         dp.n_max     = (round == 2) ? 0 : 4; // round 2 forces 0-draft / 1-token verify batch!
@@ -335,13 +338,24 @@ static mtp_run_result run_mtp_session(
         dp.id_last   = sampled;
         dp.prompt    = &history;
         dp.result    = &draft;
-        dp.result_q  = nullptr;
+        dp.result_q  = draft_temp > 0.0f ? &candidates : nullptr;
+        dp.temp      = draft_temp;
+        dp.seed      = 218;
         dp.sam_allow = with_sam;
 
         if (dp.n_max > 0) {
             common_speculative_draft(spec.get());
         } else {
             dp.drafting = false;
+        }
+        if (draft_temp > 0.0f) {
+            GGML_ASSERT(candidates.size() == draft.size());
+            for (size_t k = 0; k < draft.size(); ++k) {
+                const auto & row = candidates[k];
+                GGML_ASSERT(std::any_of(row.begin(), row.end(), [&](const llama_token_data & c) {
+                    return c.id == draft[k] && c.p > 0.0f;
+                }));
+            }
         }
         out.drafts_per_round.push_back(draft);
 
@@ -978,7 +992,15 @@ int main() {
         fprintf(stderr, "FAIL: skip_pos0 edge-case suite differed from reference!\n");
         return 1;
     }
-    fprintf(stderr, "[test-r28b-mtp] ALL 7 R28B SUITES PASSED (0-bit-diff, 0 post-short reallocs, WAW-safe)!\n");
+    // 8. A draft cut short by the confidence threshold must not leave a rejected candidate row behind.
+    set_env_flag("LLAMA_MTP_CUM_P_MIN", "0.04");
+    const auto sampled = run_mtp_session(model.get(), true, false, false, false, /*draft_temp=*/1.0f);
+    set_env_flag("LLAMA_MTP_CUM_P_MIN", nullptr);
+    GGML_ASSERT(std::any_of(sampled.drafts_per_round.begin(), sampled.drafts_per_round.end(), [](const llama_tokens & d) {
+        return !d.empty() && d.size() < 4;
+    }));
+
+    fprintf(stderr, "[test-r28b-mtp] ALL 8 R28B SUITES PASSED (0-bit-diff, 0 post-short reallocs, WAW-safe)!\n");
     llama_backend_free();
     return 0;
 }
