@@ -81,17 +81,8 @@ size_t server_prompt_cache::n_tokens() const {
     return res;
 }
 
-server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
-    // first check if the current state is contained fully in the cache
-    for (auto it = states.begin(); it != states.end(); ++it) {
-        const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
-
-        if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
-            SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
-            return nullptr;
-        }
-    }
-
+server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft,
+                                                       const restore_target * next) {
     // calculate checkpoints size to see if it will fit with the prompt
     size_t checkpoints_size = 0;
     for (const auto & ckpt : prompt.checkpoints) {
@@ -107,25 +98,63 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         return nullptr;
     }
 
-    // remove any cached prompts that are fully contained in the current prompt
-    for (auto it = states.begin(); it != states.end();) {
-        const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
-
-        if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
-            SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
-
-            it = states.erase(it);
-        } else {
-            ++it;
+    // A slot is saved before the next prompt is restored. Under pressure a FIFO save
+    // could evict the very state we are about to use. Prefer the known hit in that case.
+    auto restore = states.cend();
+    if (next && limit_size > 0 && size() > limit_size - state_size_new) {
+        int lcp = 0;
+        const auto hit = find_better(prompt, next->tokens, next->lora, lcp);
+        if (hit != states.cend() && hit->pos_min >= 0) {
+            // A recurrent state may have to rewind to a much earlier checkpoint. Protect it
+            // only when it can actually reuse more than the live slot's entire matching prefix.
+            const int n = next->tokens.size();
+            const auto reuse = hit->prompt.get_reuse(lcp, lcp < n, next->n_swa, hit->pos_min);
+            const int live = lora_should_clear_cache(prompt.lora, next->lora) ? 0 : prompt.tokens.get_common_prefix(next->tokens);
+            // At least one token must be evaluated for logits [TAG_PROMPT_LOGITS].
+            if (std::min(reuse.n_past, n - 1) > live) {
+                restore = hit;
+            }
         }
+    }
+
+    // Plan removals before mutating the cache. A declined save must preserve shorter prefixes too.
+    std::vector<decltype(states.begin())> obsolete;
+    size_t used = 0;
+    size_t before_restore = 0;
+    for (auto it = states.begin(); it != states.end(); ++it) {
+        if (it == restore) {
+            before_restore = used;
+        }
+        const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+        if (len == prompt.n_tokens() && are_lora_equal(it->prompt.lora, prompt.lora)) {
+            SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
+            return nullptr;
+        }
+        if (len == it->prompt.n_tokens() && are_lora_equal(it->prompt.lora, prompt.lora)) {
+            obsolete.push_back(it);
+            continue;
+        }
+        used += it->size();
+    }
+
+    if (restore != states.cend() && used - before_restore > limit_size - state_size_new) {
+        SRV_TRC("%s", " - saving the slot would evict the next prompt, skipping\n");
+        return nullptr;
+    }
+
+    for (auto it : obsolete) {
+        SRV_TRC(" - removing obsolete cached prompt with length %d\n", it->prompt.n_tokens());
+        states.erase(it);
     }
 
     if (limit_size > 0) {
         // make room before allocating the new vectors to avoid breaching the limit
-        while (!states.empty() && size() + state_size_new > limit_size) {
+        while (used > limit_size - state_size_new) {
+            const size_t bytes = states.front().size();
             SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
-                    states.front().size() / (1024.0 * 1024.0));
+                    bytes / (1024.0 * 1024.0));
 
+            used -= bytes;
             states.pop_front();
         }
     }
