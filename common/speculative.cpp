@@ -2482,14 +2482,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 llama_token id = LLAMA_TOKEN_NULL;
                 float p_top = 0.0f;
                 const float * h_row = nullptr;
-                std::vector<llama_token_data> compact_cands;
+                constexpr int K = 10;
+                llama_token_data topk[K];
+                const llama_token_data * candidates = nullptr;
+                size_t n_candidates = 0;
 
                 if (n_draft_vocab > 0 && draft_vocab_ids != nullptr) {
                     const float * logits = llama_get_logits_ith(ctx_dft, i_last[seq_id]);
                     h_row = dev_stage ? nullptr : llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
 
-                    constexpr int K = 10;
-                    llama_token_data topk[K];
                     int n_top = 0;
                     float min_top = -INFINITY;
                     int min_pos = 0;
@@ -2538,7 +2539,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     p_top = topk[0].p;
                     id = topk[0].id;
                     if (dp.result_q) {
-                        compact_cands.assign(topk, topk + n_top);
+                        candidates = topk;
+                        n_candidates = n_top;
                         uint64_t r = (uint64_t) (dp.seed ^ (uint32_t) (dp.pos0 + i) * 2654435761u ^ (uint32_t) seq_id);
                         r ^= r >> 33; r *= 0xff51afd7ed558ccdULL; r ^= r >> 33;
                         const float u = (float) (r & 0xFFFFFFu) / (float) 0x1000000u;
@@ -2562,9 +2564,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     }
                     id = dp.result_q ? id_sampled : cur_p->data[0].id;
                     p_top = cur_p->data[0].p;
-                    if (dp.result_q) {
-                        compact_cands.assign(cur_p->data, cur_p->data + cur_p->size);
-                    }
+                    candidates = cur_p->data;
+                    n_candidates = cur_p->size;
                 }
 
                 // only collect very high-confidence draft tokens (per-step + cumulative)
@@ -2576,16 +2577,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     continue;
                 }
 
+                // Own the distribution only for retained drafts, before the sampler can reuse its storage.
+                if (dp.result_q && n_candidates > 0) {
+                    dp.result_q->emplace_back(candidates, candidates + n_candidates);
+                }
+
                 if (n_draft_vocab == 0) {
                     common_sampler_accept(smpl, id, true);
                 }
 
                 auto & result = *dp.result;
                 result.push_back(id);
-
-                if (dp.result_q && !compact_cands.empty()) {
-                    dp.result_q->emplace_back(std::move(compact_cands));
-                }
 
                 if (params.n_max <= (int) result.size()) {
                     drafting[seq_id] = false;
