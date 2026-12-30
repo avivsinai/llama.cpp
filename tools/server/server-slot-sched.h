@@ -3,6 +3,8 @@
 #include "server-common.h"
 #include "server-task.h"
 
+#include <iterator>
+#include <limits>
 #include <list>
 #include <memory>
 #include <vector>
@@ -58,13 +60,29 @@ struct server_prompt {
         return 0 < batch_start && batch_start <= prefix_limit && prefix_limit < n_tokens() && checkpoints.empty();
     }
 
-    // Keep one early checkpoint inside the same budget as the recent ones.
-    auto checkpoint_to_evict(int32_t prefix_limit) {
-        auto it = checkpoints.begin();
-        if (prefix_limit > 0 && checkpoints.size() > 1 && (*it)->n_tokens <= prefix_limit) {
-            ++it;
+    auto checkpoint_to_evict(int32_t prefix_limit, bool spread = false) {
+        auto victim = checkpoints.begin();
+        if (prefix_limit > 0 && checkpoints.size() > 1 && (*victim)->n_tokens <= prefix_limit) {
+            ++victim; // respect the reserved system prefix in either policy
         }
-        return it;
+        if (!spread || checkpoints.size() < 4) {
+            return victim;
+        }
+
+        // Keep the newest checkpoint. Together with the incoming one it
+        // covers the tail. Remove the checkpoint that would leave the
+        // smallest gap between its neighbors, breaking ties oldest first.
+        const auto stop = std::prev(checkpoints.end());
+        int64_t best_gap = std::numeric_limits<int64_t>::max();
+        for (auto it = victim; it != stop; ++it) {
+            const int64_t left = it == checkpoints.begin() ? 0 : (*std::prev(it))->n_tokens;
+            const int64_t gap  = (*std::next(it))->n_tokens - left;
+            if (gap < best_gap) {
+                best_gap = gap;
+                victim = it;
+            }
+        }
+        return victim;
     }
 };
 

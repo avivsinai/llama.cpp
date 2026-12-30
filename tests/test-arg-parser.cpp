@@ -296,6 +296,17 @@ static void test(void) {
     assert(params.speculative.draft.n_max == 123);
 
     {
+        common_params server;
+        assert(!server.checkpoint_spread);
+        argv = {"binary_name", "--ctx-checkpoints", "8", "--checkpoint-spread"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), server, LLAMA_EXAMPLE_SERVER));
+        assert(server.checkpoint_spread && server.n_ctx_checkpoints == 8);
+        argv = {"binary_name", "--no-checkpoint-spread"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), server, LLAMA_EXAMPLE_SERVER));
+        assert(!server.checkpoint_spread);
+    }
+
+    {
         common_params synth_params;
         argv = {"binary_name", "--spec-synth-len", "3.4"};
         assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), synth_params, LLAMA_EXAMPLE_SERVER));
