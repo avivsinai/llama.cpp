@@ -2757,7 +2757,7 @@ private:
         }
 
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
-            auto victim = slot.prompt.checkpoint_to_evict(prefix_limit);
+            auto victim = slot.prompt.checkpoint_to_evict(prefix_limit, params_base.checkpoint_spread);
             const auto & cur = **victim;
 
             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",

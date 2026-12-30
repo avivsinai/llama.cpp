@@ -337,9 +337,17 @@ static void test_json_helpers(testing & t) {
 //
 
 static void test_server_prompt_reuse(testing & t) {
-    // 110 text tokens, the position of a token is its index
-    auto make_prompt = [](std::vector<std::array<llama_pos, 2>> checkpoints) {
-        llama_tokens toks(110);
+    // Text tokens, the position of a token is its index.
+    auto add_checkpoint = [](server_prompt & prompt, llama_pos first, llama_pos last) {
+        auto ckpt = std::make_shared<common_prompt_checkpoint>();
+        ckpt->pos_min  = first;
+        ckpt->pos_max  = last;
+        ckpt->n_tokens = last + 1;
+        prompt.checkpoints.push_back(std::move(ckpt));
+    };
+
+    auto make_prompt = [&](std::vector<std::array<llama_pos, 2>> checkpoints, size_t n = 110) {
+        llama_tokens toks(n);
         for (size_t i = 0; i < toks.size(); i++) {
             toks[i] = 100 + (llama_token) i;
         }
@@ -347,11 +355,7 @@ static void test_server_prompt_reuse(testing & t) {
         server_prompt res;
         res.tokens = server_tokens(toks, false);
         for (const auto & range : checkpoints) {
-            auto ckpt = std::make_shared<common_prompt_checkpoint>();
-            ckpt->pos_min  = range[0];
-            ckpt->pos_max  = range[1];
-            ckpt->n_tokens = range[1] + 1;
-            res.checkpoints.push_back(std::move(ckpt));
+            add_checkpoint(res, range[0], range[1]);
         }
         return res;
     };
@@ -381,6 +385,58 @@ static void test_server_prompt_reuse(testing & t) {
         t.assert_equal("reuse before suffix", 80, full.get_reuse(90, true, 0, 109).n_past);
         t.assert_equal("earlier edit invalidates", 0, full.get_reuse(70, true, 0, 109).n_past);
         t.assert_equal("recent state preserved", 106, full.get_reuse(108, true, 0, 109).n_past);
+    });
+
+    t.test("spread recurrent checkpoints on a shorter branch", [&](testing & t) {
+        // Three more turns, two snapshots each, then a 92,152-token replay.
+        // A recurrent state at position n - 1 has evaluated n tokens.
+        constexpr int n_live = 98982; // 98,186 prompt tokens plus the generated continuation
+        const struct {
+            llama_pos incoming;
+            int64_t   oldest;
+            int64_t   spread;
+        } steps[] = {
+            {96509, 92113, 92394}, {97017, 92166, 92166},
+            {97395, 92394, 92429}, {97635, 92429, 93704},
+            {97930, 92668, 97395}, {98182, 93036, 97635},
+        };
+        for (bool spread : {false, true}) {
+            auto prompt = make_prompt({}, n_live);
+            for (int n : {92113, 92166, 92394, 92429, 92668, 93036, 93704, 93773}) {
+                add_checkpoint(prompt, n - 1, n - 1);
+            }
+            for (const auto & step : steps) {
+                auto victim = prompt.checkpoint_to_evict(-1, spread);
+                t.assert_equal("evicted", spread ? step.spread : step.oldest, (*victim)->n_tokens);
+                prompt.checkpoints.erase(victim);
+                add_checkpoint(prompt, step.incoming - 1, step.incoming - 1);
+            }
+
+            auto reuse = [&](int n, bool more) { return prompt.get_reuse(n, more, 0, n_live - 1).n_past; };
+            t.assert_equal("shorter replay", spread ? 92113 : 0, reuse(92152, false));
+            t.assert_equal("earlier divergence", 0, reuse(92112, true));
+            t.assert_equal("new token at checkpoint", spread ? 92113 : 0, reuse(92113, true));
+            t.assert_equal("need last logits", 0, reuse(92113, false));
+            t.assert_equal("edit after an eviction", spread ? 97017 : 97635, reuse(97690, true));
+            t.assert_equal("recent tail", 97930, reuse(98000, true));
+            t.assert_equal("append to live state", n_live, reuse(n_live, true));
+        }
+    });
+
+    t.test("checkpoint eviction respects the prefix and recent tail", [&](testing & t) {
+        auto prompt = make_prompt({{2, 2}, {5, 5}, {40, 40}, {98, 98}, {99, 99}});
+        auto evict = [&](int limit) { return (*prompt.checkpoint_to_evict(limit, true))->n_tokens; };
+        t.assert_equal("smallest gap starts at zero", (int64_t) 3, evict(-1));
+        t.assert_equal("prefix reserved", (int64_t) 6, evict(3));
+
+        auto tail = make_prompt({{29, 29}, {49, 49}, {69, 69}, {99, 99}, {100, 100}, {101, 101}});
+        t.assert_equal("incoming completes tail pair", (int64_t) 101, (*tail.checkpoint_to_evict(-1, true))->n_tokens);
+
+        auto tie = make_prompt({{49, 49}, {79, 79}, {80, 80}, {81, 81}, {82, 82}, {108, 108}});
+        t.assert_equal("oldest tie", (int64_t) 81, (*tie.checkpoint_to_evict(-1, true))->n_tokens);
+
+        auto small = make_prompt({{79, 79}, {94, 94}, {95, 95}});
+        t.assert_true("small budget keeps FIFO", small.checkpoint_to_evict(-1, true) == small.checkpoints.begin());
     });
 
     t.test("recurrent", [&](testing & t) {

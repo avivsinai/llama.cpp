@@ -167,6 +167,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `-ctxcp, --ctx-checkpoints, --swa-checkpoints N` | max number of context checkpoints to create per slot (default: 32)[(more info)](https://github.com/ggml-org/llama.cpp/pull/15293)<br/>(env: LLAMA_ARG_CTX_CHECKPOINTS) |
 | `-cms, --checkpoint-min-step N` | minimum spacing between context checkpoints in tokens (default: 8192, 0 = no minimum)<br/>(env: LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT) |
 | `--checkpoint-prefix-margin N` | keep one checkpoint at least N tokens before the first user message (requires 4+ checkpoints, default: 0, 0 = disabled)<br/>(env: LLAMA_ARG_CHECKPOINT_PREFIX_MARGIN) |
+| `--checkpoint-spread, --no-checkpoint-spread` | spread checkpoints across the prompt at capacity (requires 4+ checkpoints, default: disabled)<br/>(env: LLAMA_ARG_CHECKPOINT_SPREAD) |
 | `-cram, --cache-ram N` | set the maximum cache size in MiB (default: 8192, 0 for decision models, -1 - no limit, 0 - disable)[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)<br/>(env: LLAMA_ARG_CACHE_RAM) |
 | `-kvu, --kv-unified, -no-kvu, --no-kv-unified` | use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)<br/>(env: LLAMA_ARG_KV_UNIFIED) |
 | `--cache-idle-slots, --no-cache-idle-slots` | save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)<br/>(env: LLAMA_ARG_CACHE_IDLE_SLOTS) |
@@ -363,6 +364,20 @@ per-slot limit and can displace a recent checkpoint. The extra checkpoint uses
 an existing batch start. This option needs prompt caching, a recognized first user message,
 at least four checkpoints and a nonempty batch boundary before the margin.
 Set the margin to zero (the default) to disable it.
+
+When a conversation branches or returns to a shorter prompt, the oldest
+checkpoint can be the only one before the edit. With at least four checkpoints,
+`--checkpoint-spread` changes which one the server drops at the slot limit.
+It keeps the newest existing checkpoint alongside the incoming one and
+respects any prefix protected by `--checkpoint-prefix-margin`. Among the
+rest it removes the checkpoint whose neighbors are closest in token
+position, counting the start of the prompt as position zero. Ties evict
+the oldest candidate.
+
+The limit and the rules for creating and restoring checkpoints stay the same.
+This can save work on a long rollback while increasing work on a smaller
+edit near an evicted checkpoint. Edits before every checkpoint can still
+require full prefill. The option is off by default.
 
 ### Multimodal support
 
